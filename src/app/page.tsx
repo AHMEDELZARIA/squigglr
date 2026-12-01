@@ -79,9 +79,10 @@ export default function WhoIsPractising() {
       </div>
 
       {adding && (
-        <div className="mx-auto mt-8 max-w-xl rounded-3xl bg-mint p-5 text-center">
+        <div className="mx-auto mt-8 max-w-3xl rounded-3xl bg-mint p-5 text-center">
           <h2 className="font-sans text-xl font-bold text-green">Choose a picture</h2>
-          <div className="mt-3 flex max-h-[22rem] flex-wrap justify-center gap-3 overflow-y-auto p-1">
+          {/* 36 pictures: 9 columns by 4 rows, so every row is full (6 by 6 on a narrow screen). */}
+          <div className="mt-3 grid grid-cols-6 justify-items-center gap-3 p-1 sm:grid-cols-9">
             {profiles.AVATARS.map((avatar) => (
               <button
                 key={avatar}

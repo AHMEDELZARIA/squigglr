@@ -7,8 +7,9 @@ import type { Learner } from "./types";
 
 /**
  * The pictures a child can have. All animals, so none is a person, a flag or
- * a gesture. The first eight have their own paw print on the progress trail
- * (components/icons.tsx); the others use a plain round print.
+ * a gesture. Each has a print on the progress trail that matches the animal
+ * (components/icons.tsx). There are 36, so the picker shows them as 9 columns
+ * by 4 rows; keep the count a multiple of 9 so every row is full.
  */
 export const AVATARS = [
   "🦊", "🐼", "🐸", "🦁", "🐙", "🦄", "🐢", "🐝",

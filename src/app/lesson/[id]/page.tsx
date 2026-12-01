@@ -28,12 +28,16 @@ type RouteParams = {
 };
 
 // M13 Child Screen (prototype S6 to S11, without its Start again button and
-// sticker, which the SRS does not have). It shows the lesson and relays input: each finished stroke goes to Lesson
-// Control, which is also ticked twice a second. All the rules live in
-// lib/lessonControl.ts; nothing here decides a pass.
+// sticker, which the SRS does not have). It shows the lesson and relays
+// input: each finished stroke goes to Lesson Control, which is also ticked
+// twice a second. All the rules live in lib/lessonControl.ts; nothing here
+// decides a pass.
 
-/** The names on the progress trail, one for each stage, in order. */
-const STEP_LABELS: string[] = stages.STAGES.map((step) => step.name);
+/**
+ * The names on the progress trail: one pair of prints for each drawing stage,
+ * in order. The demonstration has none, so the trail is all grey while it plays.
+ */
+const STEP_LABELS: string[] = stages.DRAWING_STAGES.map((stage) => stages.info(stage).name);
 const NO_GUIDE: Guide = { outline: [], endpoints: [] };
 const NO_FIT: Fit = { scale: 1, dx: 0, dy: 0 };
 
@@ -536,12 +540,19 @@ function fitOf(evaluation: Evaluation | null): Fit {
   return evaluation.fit;
 }
 
-/** The step reached on the progress trail: the current stage, or the last one once the lesson is complete. */
+/**
+ * The step reached on the progress trail: -1 during the demonstration (no
+ * prints yet), 0 at the first drawing stage, and the last step once the
+ * lesson is complete.
+ */
 function reachedStep(c: LessonControl): number {
   if (c.ending === "completed") {
-    return stages.STAGES.length - 1;
+    return stages.DRAWING_STAGES.length - 1;
   }
-  return stages.position(c.stage);
+  if (c.stage === "D") {
+    return -1;
+  }
+  return stages.DRAWING_STAGES.indexOf(c.stage);
 }
 
 interface GoBackCardProps {

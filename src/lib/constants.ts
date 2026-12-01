@@ -20,6 +20,9 @@
  */
 export const CANVAS_UNITS = 1000;
 
+/** A quarter circle is drawn as this many short straight pieces. More pieces make a smoother curve. */
+export const ARC_PIECES = 16;
+
 // ---------------------------------------------------------------------------
 // Scoring a drawing (lib/evaluation.ts)
 // ---------------------------------------------------------------------------
@@ -33,6 +36,17 @@ export const TRACE_TOL = 5;
 
 /** How much of one part of the shape (for example one side) must be drawn for it to count, in percent. */
 export const PART_COVER = 90;
+
+/**
+ * The least an attempt must have drawn, in total, to be judged at all: the
+ * length of all its lines added up, in percent of the diagonal of the box
+ * around the shape. Less than this (a tap or a tiny mark) is "too little to
+ * judge": the attempt is not counted, and the child is asked to try again.
+ * For the square (diagonal about 707) this is about 35 units.
+ * The team's own choice, not taken from a source. It has the same value as
+ * TRACE_TOL, but means something different, so the two can be changed apart.
+ */
+export const MIN_DRAWN = 5;
 
 /**
  * With no guide, the smallest a drawing may be: its longer side, in percent of
@@ -72,6 +86,12 @@ export const NUDGE_MAX_SCALE = 1.05;
 export const NUDGE_REACH = 3;
 
 /**
+ * When measuring how much of one line lies near another, the line is checked
+ * at points this many units apart. Smaller is more exact but slower.
+ */
+export const MEASURE_STEP = 4;
+
+/**
  * With no guide, two strokes belong to the same group when they come this
  * close, in percent of the longer side of the whole drawing's box. Used to
  * find the main drawing and ignore a separate mark far away when fitting.
@@ -107,9 +127,6 @@ export const SHOW_PASSED_MS = 2500;
 /** How long an attempt that did not pass stays on screen with its feedback (there is more to look at). */
 export const SHOW_NOT_PASSED_MS = 5000;
 
-/** With only the dots to go by: how long with nothing drawn before the arrow goes all the way round. */
-export const FULL_ARROW_MS = 8000;
-
 /** For this long after a stylus touches the screen, finger and palm touches do not draw. */
 export const PALM_MS = 1000;
 
@@ -118,6 +135,9 @@ export const ARROW_SPEED = 150;
 
 /** How long the arrow rests at the end of its trip before setting off again. */
 export const ARROW_REST_MS = 900;
+
+/** While the stylus is held down, even held still, how often that counts as input (so the pause does not run). */
+export const HELD_INPUT_MS = 250;
 
 /** How often the lesson screen asks the lesson logic whether the child has paused (calls `tick`). */
 export const TICK_MS = 500;

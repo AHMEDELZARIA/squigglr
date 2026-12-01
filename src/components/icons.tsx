@@ -7,7 +7,7 @@ import type { DrawingStage, Figure, Point } from "@/lib/types";
 const INK = "#23304a";
 const BRAND = "#5e51b8";
 
-interface IconProps {
+export interface IconProps {
   className?: string;
 }
 
@@ -148,10 +148,6 @@ const PRINTS: Record<string, React.ReactNode> = {
   ),
 };
 
-/**
- * One step of the trail: a left and a right print, toes pointing the way the
- * trail goes, the second a pace ahead of the first.
- */
 /** The print for the animals that have no print of their own: a round pad and four toes. */
 const PLAIN_PRINT = (
   <>
@@ -170,12 +166,19 @@ interface StepProps {
   done: boolean;
 }
 
-function Step({ avatar, done }: StepProps) {
-  let print = PRINTS[avatar];
+/**
+ * One step of the trail: a left and a right print, toes pointing the way the
+ * trail goes, the second a pace ahead of the first.
+ */
+function Step(props: StepProps) {
+  let print = PRINTS[props.avatar];
   if (print === undefined) {
     print = PLAIN_PRINT;
   }
-  const colour = done ? BRAND : "#c9cddb";
+  let colour = "#c9cddb"; // grey: not reached yet
+  if (props.done) {
+    colour = BRAND;
+  }
   // A print is drawn toes-up in a 20 x 26 box. Turned a quarter turn, its toes point right.
   const walking = (x: number, y: number) => `translate(${x + 26} ${y}) rotate(90)`;
   return (

@@ -30,7 +30,7 @@ export function useAdultCheck() {
 
   const close = (passed: boolean) => {
     setQuestion(null);
-    resolver.current?.(passed);
+    if (resolver.current !== null) resolver.current(passed);
     resolver.current = null;
   };
 

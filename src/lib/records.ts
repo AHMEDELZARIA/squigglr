@@ -2,12 +2,12 @@
 // Only Lesson Control writes here; the Practice story reads.
 
 import * as storage from "./storage";
-import type { AttemptRecord, DrawingStage, Ending, LessonRecord, Stage, SuggestionResponse } from "./types";
+import type { AttemptRecord, DrawingStage, Ending, LessonRecord, NewAttempt, Stage, SuggestionResponse } from "./types";
 
 /** The interface Lesson Control needs. Tests pass an in-memory version. */
 export interface RecordStore {
   startLesson(learner: string, lesson: string, start: Stage): string;
-  saveAttempt(recordId: string, attempt: Omit<AttemptRecord, "id" | "lessonRecordId">): void;
+  saveAttempt(recordId: string, attempt: NewAttempt): void;
   recordPass(recordId: string, stage: DrawingStage): void;
   recordExtension(recordId: string): void;
   offerSuggestion(recordId: string, from: DrawingStage, at: number): number;
@@ -23,22 +23,27 @@ function open(recordId: string): LessonRecord {
   return record;
 }
 
-const write = (record: LessonRecord) => storage.put("lessonRecord", record.id, record, record.learner);
+function write(record: LessonRecord): void {
+  storage.put("lessonRecord", record.id, record, record.learner);
+}
 
 export const records: RecordStore = {
   // A new record every time, even for a lesson started before, so earlier
   // attempts are kept.
-  startLesson(learner, lesson, start) {
+  startLesson(learner: string, lesson: string, start: Stage): string {
     // One lesson runs at a time. A lesson still marked in progress was cut
     // off (the page was closed or reloaded), so it is closed as unfinished.
     for (const stale of storage.list<LessonRecord>("lessonRecord", learner)) {
-      if (stale.ending === "inProgress") write({ ...stale, ending: "unfinished" });
+      if (stale.ending === "inProgress") {
+        stale.ending = "unfinished";
+        write(stale);
+      }
     }
     const record: LessonRecord = {
       id: storage.newId(),
-      learner,
-      lesson,
-      start,
+      learner: learner,
+      lesson: lesson,
+      start: start,
       furthest: start,
       passes: { T: 0, E: 0, I: 0 },
       extensions: 0,
@@ -50,42 +55,58 @@ export const records: RecordStore = {
     return record.id;
   },
 
-  saveAttempt(recordId, attempt) {
+  saveAttempt(recordId: string, attempt: NewAttempt): void {
     const record = open(recordId);
     const id = storage.newId();
-    storage.put("attempt", id, { ...attempt, id, lessonRecordId: recordId }, record.learner);
+    const saved: AttemptRecord = {
+      id: id,
+      lessonRecordId: recordId,
+      lesson: attempt.lesson,
+      stage: attempt.stage,
+      outcome: attempt.outcome,
+      result: attempt.result,
+      problems: attempt.problems,
+      settings: attempt.settings,
+      strokes: attempt.strokes,
+      endedAt: attempt.endedAt,
+    };
+    storage.put("attempt", id, saved, record.learner);
   },
 
-  recordPass(recordId, stage) {
+  recordPass(recordId: string, stage: DrawingStage): void {
     const record = open(recordId);
     record.passes[stage] += 1;
     write(record);
   },
 
-  recordExtension(recordId) {
+  recordExtension(recordId: string): void {
     const record = open(recordId);
     record.extensions += 1;
     write(record);
   },
 
-  offerSuggestion(recordId, from, at) {
+  offerSuggestion(recordId: string, from: DrawingStage, at: number): number {
     const record = open(recordId);
-    record.suggestions.push({ from, offeredAt: at, response: "pending", stage: null });
+    record.suggestions.push({ from: from, offeredAt: at, response: "pending", stage: null });
     write(record);
     return record.suggestions.length - 1;
   },
 
-  answerSuggestion(recordId, index, response, stage) {
+  answerSuggestion(recordId: string, index: number, response: SuggestionResponse, stage: DrawingStage | null): void {
     const record = open(recordId);
     const suggestion = record.suggestions[index];
-    if (!suggestion) throw new Error("unknownSuggestion");
+    if (suggestion === undefined) throw new Error("unknownSuggestion");
     if (suggestion.response !== "pending") throw new Error("alreadyAnswered");
     suggestion.response = response;
-    suggestion.stage = response === "accepted" ? stage : null;
+    if (response === "accepted") {
+      suggestion.stage = stage;
+    } else {
+      suggestion.stage = null;
+    }
     write(record);
   },
 
-  endLesson(recordId, ending, furthest) {
+  endLesson(recordId: string, ending: Ending, furthest: Stage): void {
     const record = open(recordId);
     record.ending = ending;
     record.furthest = furthest;

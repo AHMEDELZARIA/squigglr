@@ -3,55 +3,92 @@
 // offers a go-back suggestion, grants its one extension or ends.
 // It has no UI and no timers of its own: the screen calls addStroke at each
 // stylus lift and tick twice a second (every TICK_MS = 500 ms).
+// Every attempt and the lesson itself are saved through the RecordStore.
 
 import { Attempt } from "./attempt";
 import * as catalogue from "./catalogue";
 import { evaluate as realEvaluate, type Evaluate } from "./evaluation";
 import { improving } from "./improvement";
 import type { RecordStore } from "./records";
-import type { DrawingStage, Ending, Evaluation, Report, Settings, Stage, Stroke } from "./types";
+import { copySettings, defaults } from "./settings";
+import * as stages from "./stages";
+import type { DrawingStage, Ending, NewAttempt, Report, Settings, Stage, Stroke, SuggestionResponse } from "./types";
 
 export type Status = "noLesson" | "active" | "suggested" | "ended";
 
-const ORDER: Stage[] = ["D", "T", "E", "I"];
-const later = (a: Stage, b: Stage): Stage => (ORDER.indexOf(a) >= ORDER.indexOf(b) ? a : b);
 const NOTHING: Report = { feedback: [], problems: [] };
 
+/** What the lesson needs from outside. Tests replace the records, the scoring and the clock. */
 export interface Deps {
+  /** Where the attempt and lesson records are saved. */
   records: RecordStore;
-  /** Tests replace these to give each attempt's result and the time directly. */
+  /** Gives each attempt's result. Left out, the real scoring is used. */
   evaluate?: Evaluate;
+  /** The time in milliseconds. Left out, Date.now is used. */
   now?: () => number;
 }
 
+/**
+ * The counts that belong to one drawing stage of the lesson. They are kept for
+ * each stage, so a stage entered again (after the adult accepts a go-back)
+ * continues from where it was (SRS BR-002, Section 9.2).
+ */
+interface StageCounts {
+  failed: number;
+  evaluable: number;
+  extended: boolean;
+  sinceExtension: number;
+}
+
+function zeroCounts(): StageCounts {
+  return { failed: 0, evaluable: 0, extended: false, sinceExtension: 0 };
+}
+
 export class LessonControl {
-  status: Status = "noLesson"; // q
-  lessonId = ""; // l (the lesson)
-  learner = ""; // p
-  stage: Stage = "D"; // l (the stage)
-  furthest: Stage = "D"; // f
-  failed = 0; // n_f: failed attempts at this stage
-  evaluable = 0; // n_a: counted attempts at this stage
-  streak = 0; // k: failed attempts in a row
-  history: number[] = []; // H: results of the counted attempts at this stage
-  suggestionPending = false; // s
-  extended = false; // z
-  sinceExtension = 0; // x
-  settings!: Settings;
+  // The letters are the MIS names (M04) of the same state variables.
+  /** q: whether a lesson is running, waiting on a suggestion, or over. */
+  status: Status = "noLesson";
+  /** l: the lesson. */
+  lessonId = "";
+  /** p: the learner practising. */
+  learner = "";
+  /** l: the stage the child is at. */
+  stage: Stage = "D";
+  /** f: the furthest stage reached in this lesson. */
+  furthest: Stage = "D";
+  /** n_f: failed attempts at this stage. */
+  failed = 0;
+  /** n_a: counted (evaluable) attempts at this stage. */
+  evaluable = 0;
+  /** k: failed attempts in a row. Starts again at 0 whenever the stage changes. */
+  streak = 0;
+  /** H: the results of the counted attempts since this stage was entered. */
+  history: number[] = [];
+  /** s: whether a go-back suggestion is waiting for the adult. */
+  suggestionPending = false;
+  /** z: whether this stage's one extension has been granted. */
+  extended = false;
+  /** x: counted attempts made since the extension was granted. */
+  sinceExtension = 0;
+  /** set: the adult's values, read once when the lesson starts. */
+  settings: Settings;
+  /** The attempt in progress, or null between attempts and after the lesson. */
   attempt: Attempt | null = null;
   ending: Ending = "inProgress";
   /** Whether the idle check-in is showing. */
   prompted = false;
-  /** The evaluation of the attempt that ended last, for the demo panel. */
-  lastFinal: Evaluation | null = null;
+  /** The attempt that ended last, for the screen and the demo panel. */
+  lastAttempt: Attempt | null = null;
   /** How many records could not be saved, for example because the browser's storage is full. */
   unsaved = 0;
 
   private startAt: DrawingStage = "T";
   private recordId = "";
   private suggestionIndex = 0;
-  private activityBase = 0;
   private records: RecordStore;
+  private activityBase = 0;
+  /** The counts of the drawing stages the child has left, kept for a return. */
+  private savedCounts: Record<DrawingStage, StageCounts> = { T: zeroCounts(), E: zeroCounts(), I: zeroCounts() };
   private evaluate: Evaluate;
   private now: () => number;
 
@@ -68,6 +105,7 @@ export class LessonControl {
     } else {
       this.now = Date.now;
     }
+    this.settings = defaults(); // replaced by the adult's values in select()
   }
 
   /**
@@ -77,27 +115,35 @@ export class LessonControl {
    */
   select(learner: string, lessonId: string, start: Stage, settings: Settings): void {
     catalogue.lesson(lessonId); // throws unknownLesson
-    if (this.status === "active" || this.status === "suggested") this.stop();
+    if (this.isRunning()) {
+      this.stop();
+    }
     this.learner = learner;
     this.lessonId = lessonId;
-    this.settings = { ...settings };
-    this.startAt = start === "D" ? "T" : start;
+    this.settings = copySettings(settings); // a copy, so a later change on screen does not reach this lesson
+    if (start === "D") {
+      this.startAt = "T";
+    } else {
+      this.startAt = start;
+    }
     this.stage = "D";
     this.furthest = start;
     this.status = "active";
     this.ending = "inProgress";
-    this.lastFinal = null;
+    this.lastAttempt = null;
     this.attempt = null;
-    this.resetStage();
+    this.savedCounts = { T: zeroCounts(), E: zeroCounts(), I: zeroCounts() };
+    this.loadCounts(zeroCounts());
+    this.resetForNewStage();
     const recordId = this.keep(() => this.records.startLesson(learner, lessonId, start));
-    if (recordId === undefined || recordId === null) {
+    if (recordId === undefined) {
       this.recordId = ""; // saving failed; the lesson still runs
     } else {
       this.recordId = recordId;
     }
   }
 
-  /** The child continues after the demonstration. */
+  /** The demonstration has played: practice starts at the chosen stage. */
   beginPractice(): void {
     if (this.status !== "active" || this.stage !== "D") throw new Error("notAtDemonstration");
     this.enterStage(this.startAt);
@@ -111,17 +157,18 @@ export class LessonControl {
     if (attempt.outcome !== "passed") return NOTHING;
 
     const stage = attempt.stage;
-    this.lastFinal = attempt.last;
+    this.lastAttempt = attempt;
     this.save(attempt, "passed");
     this.keep(() => this.records.recordPass(this.recordId, stage));
     this.evaluable += 1;
-    this.clearSuggestion("ignored");
+    this.clearSuggestion("ignored"); // a pass answers a pending suggestion: it is no longer needed
 
-    if (stage === "I") {
+    const nextStage = stages.next(stage);
+    if (nextStage === null) {
       this.finish("completed");
       return { feedback: ["lessonComplete"], problems: [] };
     }
-    this.enterStage(stage === "T" ? "E" : "I");
+    this.enterStage(nextStage);
     return { feedback: ["stagePassed"], problems: [] };
   }
 
@@ -175,31 +222,32 @@ export class LessonControl {
     if (!this.isRunning() || this.attempt === null) return;
     if (this.attempt.strokes.length > 0) {
       this.attempt.interrupt(this.now());
+      this.lastAttempt = this.attempt;
       this.save(this.attempt, "interrupted");
     }
     this.newAttempt();
   }
 
   /** The adult answers a go-back suggestion. Accepting needs an earlier stage. */
-  answerSuggestion(accept: boolean, stage?: DrawingStage): void {
+  answerSuggestion(accept: boolean, stage: DrawingStage | null): void {
     if (!this.suggestionPending) throw new Error("noSuggestion");
     if (!accept) {
       this.clearSuggestion("declined");
       this.streak = 0; // a new suggestion needs a whole new streak
       return;
     }
-    if (stage === undefined || ORDER.indexOf(stage) >= ORDER.indexOf(this.stage)) {
+    if (stage === null || stages.position(stage) >= stages.position(this.stage)) {
       throw new Error("notEarlierStage");
     }
     this.clearSuggestion("accepted", stage);
-    this.interruptOpenAttempt();
+    this.dropOpenAttempt();
     this.enterStage(stage);
   }
 
   /** The adult leaves the lesson. It ends as unfinished. */
   stop(): void {
     if (!this.isRunning()) return;
-    this.interruptOpenAttempt();
+    this.dropOpenAttempt();
     this.finish("unfinished");
   }
 
@@ -207,28 +255,40 @@ export class LessonControl {
 
   private afterFailedAttempt(attempt: Attempt): Report {
     const s = this.settings;
-    this.lastFinal = attempt.last;
+    const evaluation = attempt.last;
+    if (evaluation === null) throw new Error("notEvaluated"); // an attempt that did not pass was evaluated
+    this.lastAttempt = attempt;
     this.save(attempt, "notPassed");
     this.evaluable += 1;
     this.failed += 1;
     this.streak += 1;
-    this.history.push(attempt.last!.result);
-    if (this.extended) this.sinceExtension += 1;
+    this.history.push(evaluation.result);
+    if (this.extended) {
+      this.sinceExtension += 1;
+    }
 
+    const notCorrected = attempt.seen.filter((o) => !o.corrected);
     const report: Report = {
       feedback: ["keepTrying"], // the effort is acknowledged first (NFR-UX-016)
-      problems: attempt.seen.filter((o) => !o.corrected).map((o) => o.problem),
+      problems: notCorrected.map((o) => o.problem),
     };
     const isImproving = improving(this.history, s.improveWindow);
     const atCap = this.evaluable >= s.attemptLimitMax;
 
     // The first rule that holds applies, in this order (SRS Table "Guided lesson state transitions").
-    const endAtLimit = this.extended
-      ? this.sinceExtension >= s.attemptExtension || atCap
-      : this.failed >= s.attemptLimit && (!isImproving || atCap);
+    let endAtLimit: boolean;
+    if (this.extended) {
+      endAtLimit = this.sinceExtension >= s.attemptExtension || atCap;
+    } else {
+      endAtLimit = this.failed >= s.attemptLimit && (!isImproving || atCap);
+    }
 
     if (endAtLimit) {
-      this.finish(atCap ? "endedAtMax" : "endedAtLimit");
+      if (atCap) {
+        this.finish("endedAtMax");
+      } else {
+        this.finish("endedAtLimit");
+      }
       report.feedback.push("lessonEnded");
       return report;
     }
@@ -236,25 +296,22 @@ export class LessonControl {
       this.extended = true; // granted once per stage
       this.sinceExtension = 0;
       this.keep(() => this.records.recordExtension(this.recordId));
-    } else if (
-      this.status === "active" &&
-      !this.suggestionPending &&
-      (this.stage === "E" || this.stage === "I") &&
-      this.streak >= s.failStreak &&
-      !isImproving
-    ) {
+    } else if (this.status === "active" && !this.suggestionPending && this.canSuggest() && this.streak >= s.failStreak && !isImproving) {
       // The stage does not change; the child keeps practising while it is pending.
       this.suggestionPending = true;
       this.status = "suggested";
-      const index = this.keep(() => this.records.offerSuggestion(this.recordId, this.stage as DrawingStage, this.now()));
-      if (index === undefined || index === null) {
-        this.suggestionIndex = 0; // saving failed; the suggestion still shows
-      } else {
-        this.suggestionIndex = index;
-      }
+      this.recordSuggestion();
     }
     this.newAttempt();
     return report;
+  }
+
+  /** A go-back can only be suggested where there is an earlier drawing stage to go back to. */
+  private canSuggest(): boolean {
+    if (this.stage === "D") {
+      return false;
+    }
+    return stages.earlier(this.stage).length > 0;
   }
 
   // ----- helpers -----
@@ -277,39 +334,54 @@ export class LessonControl {
     return this.status === "active" || this.status === "suggested";
   }
 
-  private resetStage(): void {
-    this.failed = 0;
-    this.evaluable = 0;
+  /** The streak, the history and the idle clocks start again whenever the stage changes. */
+  private resetForNewStage(): void {
     this.streak = 0;
     this.history = [];
     this.suggestionPending = false;
-    this.extended = false;
-    this.sinceExtension = 0;
     this.prompted = false;
     this.activityBase = this.now();
   }
 
   private enterStage(stage: DrawingStage): void {
+    // Keep the counts of the stage being left, and pick up those of the stage entered.
+    if (this.stage !== "D") {
+      this.savedCounts[this.stage] = {
+        failed: this.failed,
+        evaluable: this.evaluable,
+        extended: this.extended,
+        sinceExtension: this.sinceExtension,
+      };
+    }
     this.stage = stage;
-    this.furthest = later(this.furthest, stage);
-    this.resetStage();
+    this.furthest = stages.later(this.furthest, stage);
+    this.loadCounts(this.savedCounts[stage]);
+    this.resetForNewStage();
     this.newAttempt();
   }
 
-  private newAttempt(): void {
-    const stage = this.stage as DrawingStage;
-    this.attempt = new Attempt(
-      this.lessonId,
-      stage,
-      catalogue.lesson(this.lessonId).figure,
-      catalogue.problems(this.lessonId, stage),
-      this.settings.stagePass,
-      this.settings.attemptIdle,
-      this.evaluate,
-    );
+  private loadCounts(counts: StageCounts): void {
+    this.failed = counts.failed;
+    this.evaluable = counts.evaluable;
+    this.extended = counts.extended;
+    this.sinceExtension = counts.sinceExtension;
   }
 
-  private interruptOpenAttempt(): void {
+  private newAttempt(): void {
+    if (this.stage === "D") throw new Error("notAtDrawingStage");
+    const stage = this.stage;
+    this.attempt = new Attempt({
+      stage: stage,
+      figure: catalogue.lesson(this.lessonId).figure,
+      allowed: catalogue.problems(this.lessonId, stage),
+      stagePass: this.settings.stagePass,
+      attemptIdle: this.settings.attemptIdle,
+      evaluate: this.evaluate,
+    });
+  }
+
+  /** Ends an attempt in progress as interrupted, for example when the adult leaves. It is kept apart and not counted. */
+  private dropOpenAttempt(): void {
     if (this.attempt !== null && this.attempt.outcome === "open" && this.attempt.strokes.length > 0) {
       this.attempt.interrupt(this.now());
       this.save(this.attempt, "interrupted");
@@ -317,23 +389,45 @@ export class LessonControl {
     this.attempt = null;
   }
 
-  private clearSuggestion(response: "accepted" | "declined" | "ignored", stage: DrawingStage | null = null): void {
+  /** Records the suggestion just offered at the current stage. */
+  private recordSuggestion(): void {
+    const from = this.stage;
+    if (from === "D") return; // never happens: canSuggest is false at the demonstration
+    const index = this.keep(() => this.records.offerSuggestion(this.recordId, from, this.now()));
+    if (index === undefined) {
+      this.suggestionIndex = 0; // saving failed; the suggestion still shows
+    } else {
+      this.suggestionIndex = index;
+    }
+  }
+
+  /** Settles a pending suggestion and records how it was answered. */
+  private clearSuggestion(response: SuggestionResponse, stage: DrawingStage | null = null): void {
     if (!this.suggestionPending) return;
     this.keep(() => this.records.answerSuggestion(this.recordId, this.suggestionIndex, response, stage));
     this.suggestionPending = false;
     this.status = "active";
   }
 
+  /** Saves one attempt with its actual strokes, never a corrected shape (BR-004). */
   private save(attempt: Attempt, outcome: "passed" | "notPassed" | "interrupted"): void {
-    const record = {
-      lesson: attempt.lesson,
+    let result: number | null = null;
+    if (outcome !== "interrupted" && attempt.last !== null) {
+      result = attempt.last.result;
+    }
+    let endedAt = this.now();
+    if (attempt.endedAt !== null) {
+      endedAt = attempt.endedAt;
+    }
+    const record: NewAttempt = {
+      lesson: this.lessonId,
       stage: attempt.stage,
-      outcome,
-      result: outcome === "interrupted" ? null : attempt.last!.result,
+      outcome: outcome,
+      result: result,
       problems: attempt.seen,
       settings: this.settings,
-      strokes: attempt.strokes, // the actual strokes, never a corrected shape (BR-004)
-      endedAt: attempt.endedAt!,
+      strokes: attempt.strokes,
+      endedAt: endedAt,
     };
     this.keep(() => this.records.saveAttempt(this.recordId, record));
   }

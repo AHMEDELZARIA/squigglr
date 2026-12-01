@@ -20,7 +20,7 @@ export const AVATARS = [
 
 /** Creates a profile and saves the default settings for it. */
 export function create(avatar: string): Learner {
-  const learner: Learner = { id: storage.newId(), avatar, createdAt: Date.now() };
+  const learner: Learner = { id: storage.newId(), avatar: avatar, createdAt: Date.now() };
   storage.put("learner", learner.id, learner);
   settings.save(learner.id, settings.defaults());
   return learner;
@@ -42,5 +42,6 @@ export function clearActive(): void {
 /** The active learner, or null when no child has been chosen. */
 export function active(): Learner | null {
   const id = storage.get<string>("active", "current");
-  return id === null ? null : storage.get<Learner>("learner", id);
+  if (id === null) return null;
+  return storage.get<Learner>("learner", id);
 }

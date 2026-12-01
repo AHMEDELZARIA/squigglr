@@ -3,10 +3,22 @@
 
 import { MAX_HINTS } from "./constants";
 import type { Evaluate } from "./evaluation";
-import type { DrawingProblem, DrawingStage, Evaluation, Figure, Observed, Stroke } from "./types";
+import type { DrawingProblem, DrawingProblemKind, DrawingStage, Evaluation, Figure, Observed, Stroke } from "./types";
 
 export type Outcome = "open" | "passed" | "notPassed" | "invalid" | "interrupted";
 
+/** Everything an attempt needs to know when it starts. */
+export interface AttemptSetup {
+  stage: DrawingStage;
+  figure: Figure;
+  /** The drawing problems that may be reported at this stage. */
+  allowed: DrawingProblem[];
+  /** The pass mark (STAGE_PASS). */
+  stagePass: number;
+  /** The pause, in seconds, after which an attempt that has not passed gets a hint or ends (ATTEMPT_IDLE). */
+  attemptIdle: number;
+  evaluate: Evaluate;
+}
 
 const same = (a: DrawingProblem, b: DrawingProblem) => a.kind === b.kind && a.index === b.index;
 
@@ -23,22 +35,20 @@ export class Attempt {
   private hintAt = 0;
   private strokesAtHint = 0;
 
-  constructor(
-    readonly lesson: string,
-    readonly stage: DrawingStage,
-    private figure: Figure,
-    private allowed: DrawingProblem[],
-    private stagePass: number,
-    /** Seconds. */
-    private attemptIdle: number,
-    private evaluate: Evaluate,
-  ) {}
+  readonly stage: DrawingStage;
+  private setup: AttemptSetup;
+
+  constructor(setup: AttemptSetup) {
+    this.setup = setup;
+    this.stage = setup.stage;
+  }
 
   /** Called at each stylus lift. Evaluates all strokes so far; a pass ends the attempt at once. */
   addStroke(stroke: Stroke, now: number): void {
     if (this.outcome !== "open") throw new Error("attemptEnded");
     this.strokes.push(stroke);
-    this.last = this.evaluate(this.strokes, this.figure, this.stage, this.allowed, this.stagePass);
+    const s = this.setup;
+    this.last = s.evaluate(this.strokes, s.figure, s.stage, s.allowed, s.stagePass);
     // Something drawn off the figure is noted at every lift. A missed part or
     // endpoint, or a drawing that is still small, is not: the child may simply
     // not have finished yet.
@@ -69,7 +79,7 @@ export class Attempt {
    */
   checkIdle(now: number, lastInputAt: number): boolean {
     if (this.outcome !== "open" || this.strokes.length === 0 || this.last === null) return false;
-    if (now - Math.max(lastInputAt, this.hintAt) < this.attemptIdle * 1000) return false;
+    if (now - Math.max(lastInputAt, this.hintAt) < this.setup.attemptIdle * 1000) return false;
     if (this.last.class === "invalid") {
       this.end("invalid", now);
       return false;
@@ -108,7 +118,7 @@ export class Attempt {
     this.endedAt = now;
   }
 
-  private note(observedNow: DrawingProblem[], kinds: DrawingProblem["kind"][]): void {
+  private note(observedNow: DrawingProblem[], kinds: DrawingProblemKind[]): void {
     for (const entry of this.seen) {
       if (kinds.includes(entry.problem.kind)) {
         entry.corrected = !observedNow.some((d) => same(d, entry.problem));

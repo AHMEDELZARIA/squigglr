@@ -9,6 +9,7 @@ import * as catalogue from "@/lib/catalogue";
 import { problemFeedback } from "@/lib/feedback";
 import * as profiles from "@/lib/profiles";
 import * as records from "@/lib/records";
+import * as stages from "@/lib/stages";
 import type { AttemptRecord, Ending, Learner, LessonRecord, Stage } from "@/lib/types";
 
 // "Practice history" (in the place of the prototype's S5). For one child:
@@ -16,12 +17,10 @@ import type { AttemptRecord, Ending, Learner, LessonRecord, Stage } from "@/lib/
 // strokes, step, outcome, result and the problems seen (FR-REC-001 to
 // FR-REC-010). The SRS's progress summary is a later phase and is not here.
 
-const STAGE: Record<Stage, string> = {
-  D: "Demonstration",
-  T: "Full outline",
-  E: "Endpoints only",
-  I: "On my own",
-};
+/** The name of a stage, from lib/stages.ts. */
+function stageName(stage: Stage): string {
+  return stages.info(stage).name;
+}
 
 const ENDING: Record<Ending, string> = {
   inProgress: "In progress",
@@ -53,17 +52,26 @@ export default function PracticeRecords() {
   useEffect(() => {
     const all = profiles.learners();
     setLearners(all);
-    if (ready) setShown((s) => s ?? active ?? all[0] ?? null);
+    if (!ready) return;
+    // Keep the child already shown; otherwise show the one practising, or else the first.
+    setShown((current) => {
+      if (current !== null) return current;
+      if (active !== null) return active;
+      if (all.length > 0) return all[0];
+      return null;
+    });
   }, [ready, active]);
 
   useEffect(() => {
-    if (!shown) return;
-    setLessons(
-      records
-        .lessonRecords(shown.id)
-        .reverse()
-        .map((record) => ({ record, attempts: records.attempts(shown.id, record.id) })),
-    );
+    if (shown === null) return;
+    const stories: LessonStory[] = records
+      .lessonRecords(shown.id)
+      .reverse()
+      .map((record) => {
+        const story: LessonStory = { record: record, attempts: records.attempts(shown.id, record.id) };
+        return story;
+      });
+    setLessons(stories);
   }, [shown]);
 
   return (
@@ -72,17 +80,20 @@ export default function PracticeRecords() {
       back="/grown-ups"
       right={
         <div className="flex gap-2">
-          {learners.map((learner, i) => (
+          {learners.map((learner, i) => {
+            const isShown = shown !== null && learner.id === shown.id;
+            return (
             <button
               key={learner.id}
               onClick={() => setShown(learner)}
               aria-label={`Show child ${i + 1}`}
-              aria-pressed={learner.id === shown?.id}
-              className={`rounded-2xl p-1 ${learner.id === shown?.id ? "border-2 border-edge" : "border-2 border-transparent"}`}
+              aria-pressed={isShown}
+              className={`rounded-2xl p-1 ${isShown ? "border-2 border-edge" : "border-2 border-transparent"}`}
             >
-              <Avatar avatar={learner.avatar} size="sm" selected={learner.id === shown?.id} />
+              <Avatar avatar={learner.avatar} size="sm" selected={isShown} />
             </button>
-          ))}
+            );
+          })}
         </div>
       }
     >
@@ -90,10 +101,12 @@ export default function PracticeRecords() {
       <p className="mt-6 rounded-2xl bg-panel px-5 py-4 text-xl">This shows practice, not an assessment.</p>
 
       <div>
-        {lessons.length === 0 && (
-          <p className="mt-6 text-center text-xl text-muted">{shown?.avatar} has no lessons yet.</p>
+        {lessons.length === 0 && shown !== null && (
+          <p className="mt-6 text-center text-xl text-muted">{shown.avatar} has no lessons yet.</p>
         )}
-        {lessons.map(({ record, attempts }) => {
+        {lessons.map((story) => {
+          const record = story.record;
+          const attempts = story.attempts;
           const lesson = catalogue.lesson(record.lesson);
           return (
             <section key={record.id} className="mt-4 rounded-3xl border-2 border-edge p-5">
@@ -105,8 +118,8 @@ export default function PracticeRecords() {
               </h2>
               <dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1 text-sm sm:grid-cols-3">
                 <Item label="How it ended" value={ENDING[record.ending]} />
-                <Item label="Started at" value={STAGE[record.start]} />
-                <Item label="Furthest step" value={STAGE[record.furthest]} />
+                <Item label="Started at" value={stageName(record.start)} />
+                <Item label="Furthest step" value={stageName(record.furthest)} />
                 <Item
                   label="Passes (outline / endpoints / own)"
                   value={`${record.passes.T} / ${record.passes.E} / ${record.passes.I}`}
@@ -117,7 +130,7 @@ export default function PracticeRecords() {
                   value={
                     record.suggestions.length === 0
                       ? "None"
-                      : record.suggestions.map((s) => `${STAGE[s.from]}: ${s.response}`).join("; ")
+                      : record.suggestions.map((s) => `${stageName(s.from)}: ${s.response}`).join("; ")
                   }
                 />
               </dl>
@@ -127,7 +140,7 @@ export default function PracticeRecords() {
                     <StrokePreview strokes={attempt.strokes} figure={lesson.figure} size="sm" />
                     <div className="text-sm">
                       <p className="font-bold">
-                        Attempt {i + 1}: {STAGE[attempt.stage]}
+                        Attempt {i + 1}: {stageName(attempt.stage)}
                       </p>
                       <p className="mt-1">
                         <span className={`rounded-full px-3 py-0.5 text-xs font-bold ${PILL[attempt.outcome]}`}>

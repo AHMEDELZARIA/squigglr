@@ -11,6 +11,7 @@ import { useActiveLearner } from "@/components/useActiveLearner";
 import * as audio from "@/lib/audio";
 import { LESSONS } from "@/lib/catalogue";
 import * as settings from "@/lib/settings";
+import * as stages from "@/lib/stages";
 import type { DrawingStage, SettingName, Settings } from "@/lib/types";
 
 /** The part of the web address that names the lesson, e.g. "square" in /lesson/square. */
@@ -24,18 +25,6 @@ type RouteParams = {
 // change any of them first. The values are the nine adult-set values of
 // BR-008: three up front, as in the prototype, and the rest under "More
 // settings".
-
-/** A stage the adult can choose to start at, with its name on screen. */
-interface StageOption {
-  stage: DrawingStage;
-  label: string;
-}
-
-const STAGES: StageOption[] = [
-  { stage: "T", label: "Full outline" },
-  { stage: "E", label: "Endpoints only" },
-  { stage: "I", label: "On my own" },
-];
 
 const MORE: SettingName[] = [
   "stagePass",
@@ -121,8 +110,8 @@ export default function LessonReady() {
   const [talks, setTalks] = useState(true);
 
   useEffect(() => {
-    if (ready && (!learner || !lesson)) router.replace("/");
-    if (learner) {
+    if (ready && (learner === null || lesson === undefined)) router.replace("/");
+    if (learner !== null) {
       const loaded = settings.load(learner.id);
       setSaved(loaded);
       setValues(loaded);
@@ -130,9 +119,14 @@ export default function LessonReady() {
     }
   }, [ready, learner, lesson, router]);
 
-  if (!learner || !lesson) return null;
+  if (learner === null || lesson === undefined) return null;
 
-  const set = (name: SettingName, value: number) => setValues((v) => ({ ...v, [name]: value }));
+  /** Changes one value. React needs a new object to redraw, so the values are copied first. */
+  const set = (name: SettingName, value: number) => {
+    const next = settings.copySettings(values);
+    next[name] = value;
+    setValues(next);
+  };
   const bad = settings.check(values);
   const brokenRules = RULES.filter((rule) => rule.names.every((n) => bad.includes(n)));
   const changed = settings.SETTING_NAMES.some((n) => values[n] !== saved[n]);
@@ -140,7 +134,8 @@ export default function LessonReady() {
   const begin = async () => {
     if (bad.length > 0) return;
     // Starting a lesson, and changing saved values, need the adult check (SAF-RAY-001, SAF-RAY-008).
-    if (!(await ask())) return;
+    const passed = await ask();
+    if (!passed) return;
     if (changed) settings.save(learner.id, values);
     if (talks !== settings.audio(learner.id)) settings.setAudio(learner.id, talks);
     audio.setEnabled(talks);
@@ -181,7 +176,8 @@ export default function LessonReady() {
           <section className="pb-5">
             <h2 className="font-sans text-2xl font-bold">{learner.avatar} starts at:</h2>
             <div className="mt-2 grid grid-cols-3 gap-3" role="radiogroup" aria-label="Starting step">
-              {STAGES.map(({ stage, label }, i) => {
+              {stages.DRAWING_STAGES.map((stage) => {
+                const step = stages.info(stage);
                 const selected = start === stage;
                 return (
                   <button
@@ -195,7 +191,7 @@ export default function LessonReady() {
                     }`}
                   >
                     <span className="absolute top-2 left-2 flex h-7 w-7 items-center justify-center rounded-full border-2 border-edge bg-white text-sm font-bold">
-                      {i + 1}
+                      {step.number}
                     </span>
                     {selected && (
                       <span className="absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-brand text-sm font-bold text-white">
@@ -203,7 +199,7 @@ export default function LessonReady() {
                       </span>
                     )}
                     <StageGuide figure={lesson.figure} stage={stage} className="mx-auto h-16 w-16" />
-                    <span className="text-lg font-bold">{label}</span>
+                    <span className="text-lg font-bold">{step.name}</span>
                   </button>
                 );
               })}

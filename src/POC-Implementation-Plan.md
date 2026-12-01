@@ -270,9 +270,8 @@ export interface Learner {
 
 export type RecordOutcome = "passed" | "notPassed" | "interrupted";
 
-export interface AttemptRecord {
-  id: string;
-  lessonRecordId: string;
+/** An attempt as Lesson Control hands it over, before the store gives it its ids. */
+export interface NewAttempt {
   lesson: string;
   stage: DrawingStage;
   outcome: RecordOutcome;
@@ -284,6 +283,13 @@ export interface AttemptRecord {
   endedAt: number;
 }
 
+/** A saved attempt: a new attempt plus its own id and the lesson record it belongs to. */
+export interface AttemptRecord extends NewAttempt {
+  id: string;
+  lessonRecordId: string;
+}
+
+/** How a lesson ended, or "inProgress" while it runs. */
 export type Ending =
   | "inProgress"
   | "completed"
@@ -344,6 +350,9 @@ export interface LessonRecord {
  */
 export const CANVAS_UNITS = 1000;
 
+/** A quarter circle is drawn as this many short straight pieces. More pieces make a smoother curve. */
+export const ARC_PIECES = 16;
+
 // ---------------------------------------------------------------------------
 // Scoring a drawing (lib/evaluation.ts)
 // ---------------------------------------------------------------------------
@@ -357,6 +366,17 @@ export const TRACE_TOL = 5;
 
 /** How much of one part of the shape (for example one side) must be drawn for it to count, in percent. */
 export const PART_COVER = 90;
+
+/**
+ * The least an attempt must have drawn, in total, to be judged at all: the
+ * length of all its lines added up, in percent of the diagonal of the box
+ * around the shape. Less than this (a tap or a tiny mark) is "too little to
+ * judge": the attempt is not counted, and the child is asked to try again.
+ * For the square (diagonal about 707) this is about 35 units.
+ * The team's own choice, not taken from a source. It has the same value as
+ * TRACE_TOL, but means something different, so the two can be changed apart.
+ */
+export const MIN_DRAWN = 5;
 
 /**
  * With no guide, the smallest a drawing may be: its longer side, in percent of
@@ -396,6 +416,12 @@ export const NUDGE_MAX_SCALE = 1.05;
 export const NUDGE_REACH = 3;
 
 /**
+ * When measuring how much of one line lies near another, the line is checked
+ * at points this many units apart. Smaller is more exact but slower.
+ */
+export const MEASURE_STEP = 4;
+
+/**
  * With no guide, two strokes belong to the same group when they come this
  * close, in percent of the longer side of the whole drawing's box. Used to
  * find the main drawing and ignore a separate mark far away when fitting.
@@ -431,9 +457,6 @@ export const SHOW_PASSED_MS = 2500;
 /** How long an attempt that did not pass stays on screen with its feedback (there is more to look at). */
 export const SHOW_NOT_PASSED_MS = 5000;
 
-/** With only the dots to go by: how long with nothing drawn before the arrow goes all the way round. */
-export const FULL_ARROW_MS = 8000;
-
 /** For this long after a stylus touches the screen, finger and palm touches do not draw. */
 export const PALM_MS = 1000;
 
@@ -442,6 +465,9 @@ export const ARROW_SPEED = 150;
 
 /** How long the arrow rests at the end of its trip before setting off again. */
 export const ARROW_REST_MS = 900;
+
+/** While the stylus is held down, even held still, how often that counts as input (so the pause does not run). */
+export const HELD_INPUT_MS = 250;
 
 /** How often the lesson screen asks the lesson logic whether the child has paused (calls `tick`). */
 export const TICK_MS = 500;
@@ -462,7 +488,7 @@ Nothing else about a lesson is written by hand. The app works everything out fro
 **Helpers that build a figure.** Writing every part out by hand would be long and easy to get wrong, so a figure is built by a small helper function from a few numbers:
 
 - `polygon(corners)` is for any closed shape with straight sides. It is given the corners in drawing order and makes one side from each corner to the next, with the last corner joining back to the first. The corners are also the dots. For example, the square is `polygon` with its four corners (250, 250), (750, 250), (750, 750) and (250, 750), which gives four sides: top, right, bottom and left.
-- `arc(...)` makes a quarter of a circle as 16 short straight pieces. The circle is four of them.
+- `circle(centre, radius)` is for a circle. It makes four quarter arcs with `arc`, each of `ARC_PIECES` (16) short straight pieces, and puts the dots where the quarters meet, with `pointOnCircle`. The circle lesson is `circle({ x: 500, y: 500 }, 250)`. Before, the circle was built inline with two `.map` calls, and its dots came from an "arc" of zero length whose first point was taken; a second curved lesson would have copied that trick.
 
 **Why this is cleaner.** Before, the square's corners were a separate list above the catalogue, and the sides were made from it with one hard-to-read line (`corners.map((c, i) => [c, corners[(i + 1) % 4]])`). A reader had to look in two places and work out that line to see the shape. Now:
 
@@ -479,11 +505,11 @@ Nothing else about a lesson is written by hand. The app works everything out fro
 | Rectangle | `polygon` with 4 corners, wider than tall |
 | Hexagon | `polygon` with 6 corners |
 
-A shape with curves uses `arc`, or a new helper written once for that kind of curve. Even then only the catalogue changes: the scoring, the stages and the screens do not, because they only ever read a figure's parts and endpoints. This is why lessons are data: a new lesson is one more entry, whatever the shape, and the rules are tested once for all of them.
+A shape with curves uses `circle` or `arc`, or a new helper written once for that kind of curve. Even then only the catalogue changes: the scoring, the stages and the screens do not, because they only ever read a figure's parts and endpoints. This is why lessons are data: a new lesson is one more entry, whatever the shape, and the rules are tested once for all of them.
 
 **What to look for.**
 
-- `polygon()` and `arc()`: the helpers that build a figure.
+- `polygon()`, `circle()`, `arc()` and `pointOnCircle()`: the helpers that build a figure.
 - `LESSONS`: the whole catalogue. Adding the triangle is one more entry.
 - `guide()`: what the child is shown at each stage.
 - `problems()`: what may be said about a drawing at each stage. "Too small" and "stretched" exist only where there is no guide.
@@ -497,24 +523,50 @@ A shape with curves uses `arc`, or a new helper written once for that kind of cu
 // entry to LESSONS, with no change to the rules (NFR-MAINT-001).
 // The drawing area is 1000 x 1000 units, whatever the size of the screen.
 
+import { ARC_PIECES } from "./constants";
 import type { DrawingProblem, DrawingStage, Figure, Guide, Path, Point } from "./types";
+
+/** The kinds of lesson in the SRS catalogue. The POC has shapes only. */
+export type LessonCategory = "line" | "shape" | "simpleDrawing";
 
 export interface Lesson {
   id: string;
   name: string;
-  category: "line" | "shape" | "simpleDrawing";
+  category: LessonCategory;
   /** The required parts, in the order the demonstration draws them, and the required endpoints. */
   figure: Figure;
 }
 
-/** A quarter of a circle as a path of short straight pieces. Angles in degrees, clockwise from the top. */
-function arc(cx: number, cy: number, r: number, from: number, to: number, pieces = 16): Path {
+/**
+ * The point on a circle at an angle, in degrees clockwise from the top
+ * (0 is the top, 90 the right, 180 the bottom, 270 the left).
+ */
+function pointOnCircle(centre: Point, radius: number, angle: number): Point {
+  const radians = (angle * Math.PI) / 180;
+  return { x: centre.x + radius * Math.sin(radians), y: centre.y - radius * Math.cos(radians) };
+}
+
+/** A piece of a circle, from one angle to another, as ARC_PIECES short straight lines. */
+function arc(centre: Point, radius: number, from: number, to: number): Path {
   const path: Path = [];
-  for (let i = 0; i <= pieces; i++) {
-    const a = ((from + ((to - from) * i) / pieces) * Math.PI) / 180;
-    path.push({ x: cx + r * Math.sin(a), y: cy - r * Math.cos(a) });
+  for (let i = 0; i <= ARC_PIECES; i++) {
+    const angle = from + ((to - from) * i) / ARC_PIECES;
+    path.push(pointOnCircle(centre, radius, angle));
   }
   return path;
+}
+
+/**
+ * A circle as four quarter arcs, drawn clockwise from the top. The four
+ * points where the arcs meet (top, right, bottom, left) are its dots.
+ * The SRS lists no endpoints for the circle, which would leave the
+ * endpoints-only stage with nothing to show, so these four are used.
+ */
+function circle(centre: Point, radius: number): Figure {
+  const quarters = [0, 90, 180, 270];
+  const parts: Path[] = quarters.map((start) => arc(centre, radius, start, start + 90));
+  const endpoints: Point[] = quarters.map((angle) => pointOnCircle(centre, radius, angle));
+  return { parts: parts, endpoints: endpoints };
 }
 
 /**
@@ -549,25 +601,23 @@ export const LESSONS: Lesson[] = [
     id: "circle",
     name: "Circle",
     category: "shape",
-    // Four quarter arcs, which together close the circle. The SRS lists no
-    // endpoints for the circle, which would leave the endpoints-only stage
-    // with nothing to show, so the POC uses the four points where the arcs meet.
-    figure: {
-      parts: [0, 90, 180, 270].map((a) => arc(500, 500, 250, a, a + 90)),
-      endpoints: [0, 90, 180, 270].map((a) => arc(500, 500, 250, a, a, 1)[0]),
-    },
+    // Four quarter arcs; the four points where they meet are the dots.
+    figure: circle({ x: 500, y: 500 }, 250),
   },
 ];
 
 export function lesson(id: string): Lesson {
-  const found = LESSONS.find((l) => l.id === id);
-  if (!found) throw new Error("unknownLesson");
-  return found;
+  for (const entry of LESSONS) {
+    if (entry.id === id) {
+      return entry;
+    }
+  }
+  throw new Error("unknownLesson");
 }
 
 /** The whole figure as the outline at T, only the endpoints at E, nothing at I. */
 export function guide(id: string, stage: DrawingStage): Guide {
-  const { figure } = lesson(id);
+  const figure = lesson(id).figure;
   if (stage === "T") return { outline: figure.parts, endpoints: [] };
   if (stage === "E") return { outline: [], endpoints: figure.endpoints };
   return { outline: [], endpoints: [] };
@@ -579,13 +629,19 @@ export function guide(id: string, stage: DrawingStage): Guide {
  * too small, or stretched (the right shape, but too wide or too tall).
  */
 export function problems(id: string, stage: DrawingStage): DrawingProblem[] {
-  const { figure } = lesson(id);
-  const all: DrawingProblem[] = [
-    ...figure.parts.map((_, index): DrawingProblem => ({ kind: "missedPart", index })),
-    ...figure.endpoints.map((_, index): DrawingProblem => ({ kind: "missedEndpoint", index })),
-    { kind: "offFigure", index: 0 },
-  ];
-  if (stage === "I") all.push({ kind: "tooSmall", index: 0 }, { kind: "stretched", index: 0 });
+  const figure = lesson(id).figure;
+  const all: DrawingProblem[] = [];
+  for (let index = 0; index < figure.parts.length; index++) {
+    all.push({ kind: "missedPart", index: index });
+  }
+  for (let index = 0; index < figure.endpoints.length; index++) {
+    all.push({ kind: "missedEndpoint", index: index });
+  }
+  all.push({ kind: "offFigure", index: 0 });
+  if (stage === "I") {
+    all.push({ kind: "tooSmall", index: 0 });
+    all.push({ kind: "stretched", index: 0 });
+  }
   return all;
 }
 ```
@@ -617,7 +673,7 @@ export function problems(id: string, stage: DrawingStage): DrawingProblem[] {
 "use client";
 
 import { useCallback, useEffect, useRef } from "react";
-import { ARROW_REST_MS, ARROW_SPEED, CANVAS_UNITS, DEMO_DRAW_MS, PALM_MS } from "@/lib/constants";
+import { ARROW_REST_MS, ARROW_SPEED, CANVAS_UNITS, DEMO_DRAW_MS, HELD_INPUT_MS, PALM_MS } from "@/lib/constants";
 import type { Guide, Path, Point, Stroke } from "@/lib/types";
 
 // M01 Input Device and M02 Display in one component. It turns the browser's
@@ -628,15 +684,24 @@ import type { Guide, Path, Point, Stroke } from "@/lib/types";
 /** Positions closer together than this, in drawing units, are thinned out. */
 const MIN_STEP = 2;
 
-/** The arrow that shows the child where to start and which way to go. */
+/**
+ * The arrow that shows the child which way to go, from one dot to the next.
+ * Each trip covers one leg, then the arrow rests; the next trip starts where
+ * the last one ended. After the last leg it starts again at the first.
+ */
 interface Arrow {
-  /** The path the arrow moves along. */
-  path: Path;
-  /** How far along the path it goes before resting, in drawing units. */
-  reach: number;
+  /** The legs, in order: for a lesson, its parts (the square's sides, the circle's quarters). */
+  legs: Path[];
 }
 
 /** A point on a path, and the direction of travel there (an angle in radians). */
+/** One band of the glow over a missing stretch. */
+interface GlowBand {
+  colour: string;
+  /** In drawing units. */
+  width: number;
+}
+
 interface PointOnPath {
   at: Point;
   angle: number;
@@ -662,10 +727,10 @@ interface Props {
   /** Where the drawing starts, shown as a green dot, as in the demonstration. */
   startDot?: Point;
   /**
-   * A small arrow that travels along the path from its start, to show which
-   * way to go. It goes as far as `reach` (a distance along the path), rests,
-   * and sets off again. It moves along the shape; it does not draw it. It is
-   * only shown while the child is not drawing.
+   * A small arrow that travels from one dot to the next, to show which way to
+   * go: one leg per trip, a rest, then the next leg, and round again. It moves
+   * along the shape; it does not draw it. It is only shown while the child is
+   * not drawing.
    */
   arrow?: Arrow;
 }
@@ -717,11 +782,25 @@ export function DrawingCanvas(props: Props) {
   const latest = useRef(props);
   latest.current = props;
 
-  const paint = useCallback((demoProgress?: number, arrowAt?: number) => {
+  const paint = useCallback((demoProgress?: number, arrowLeg?: number, arrowAt?: number) => {
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) return;
-    const { guide, strokes, demonstration, marks, glow, startDot, arrow } = latest.current;
+    if (canvas === null) return;
+    const ctx = canvas.getContext("2d");
+    if (ctx === null) return;
+    const now = latest.current;
+    const guide = now.guide;
+    const strokes = now.strokes;
+    const demonstration = now.demonstration;
+    const startDot = now.startDot;
+    const arrow = now.arrow;
+    let marks: Point[] = [];
+    if (now.marks !== undefined) {
+      marks = now.marks;
+    }
+    let glow: Path[] = [];
+    if (now.glow !== undefined) {
+      glow = now.glow;
+    }
     const scale = canvas.width / CANVAS_UNITS;
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, CANVAS_UNITS, CANVAS_UNITS);
@@ -729,17 +808,19 @@ export function DrawingCanvas(props: Props) {
     ctx.lineJoin = "round";
 
     // The glow over a stretch that was not drawn: a wide pale band, under everything else.
-    for (const [colour, width] of [
-      ["#fdf8e6", 130],
-      ["#f9e7a0", 80],
-    ] as const) {
-      ctx.strokeStyle = colour;
-      ctx.lineWidth = width;
-      (glow ?? []).forEach((p) => trace(ctx, p));
+    // Two bands: a wide very pale one, then a narrower, stronger one on top.
+    const bands: GlowBand[] = [
+      { colour: "#fdf8e6", width: 130 },
+      { colour: "#f9e7a0", width: 80 },
+    ];
+    for (const band of bands) {
+      ctx.strokeStyle = band.colour;
+      ctx.lineWidth = band.width;
+      glow.forEach((p) => trace(ctx, p));
     }
 
     // Marks that show where something is missing: a soft glow, drawn under the strokes.
-    (marks ?? []).forEach((p) => {
+    marks.forEach((p) => {
       ctx.fillStyle = "#f9e7a0";
       ctx.beginPath();
       ctx.arc(p.x, p.y, 60, 0, Math.PI * 2);
@@ -771,15 +852,16 @@ export function DrawingCanvas(props: Props) {
       ctx.arc(startDot.x, startDot.y, 24, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (arrow && arrowAt !== undefined && current.current === null) {
-      // The arrow: a head with a short tail behind it, at `arrowAt` along the path.
-      const head = along(arrow.path, arrowAt);
+    if (arrow && arrowLeg !== undefined && arrowAt !== undefined && current.current === null) {
+      // The arrow: a head with a short tail behind it, `arrowAt` along leg number `arrowLeg`.
+      const leg = arrow.legs[arrowLeg];
+      const head = along(leg, arrowAt);
       ctx.strokeStyle = "#2e8b6e";
       ctx.fillStyle = "#2e8b6e";
       ctx.lineWidth = 10;
       ctx.beginPath();
       for (let d = Math.max(0, arrowAt - ARROW_TAIL); d <= arrowAt; d += 8) {
-        const p = along(arrow.path, d).at;
+        const p = along(leg, d).at;
         if (d === Math.max(0, arrowAt - ARROW_TAIL)) ctx.moveTo(p.x, p.y);
         else ctx.lineTo(p.x, p.y);
       }
@@ -841,17 +923,17 @@ export function DrawingCanvas(props: Props) {
     return () => observer.disconnect();
   }, [paint]);
 
-  // The arrow's trip is timed from when it first appears, or its reach
-  // changes, and not from each repaint of the screen around it.
-  const arrowReach = props.arrow?.reach;
+  // The arrow's trips are timed from when it appears, and not from each
+  // repaint of the screen around it. Each time it appears it starts at the first leg.
+  const arrowShown = props.arrow !== undefined;
   const arrowSince = useRef(0);
   useEffect(() => {
     arrowSince.current = performance.now();
-  }, [arrowReach]);
+  }, [arrowShown]);
 
   // Repaint when what should be shown changes, and run the demonstration or the arrow.
   useEffect(() => {
-    if (!props.demonstration && arrowReach === undefined) return void paint();
+    if (!props.demonstration && !arrowShown) return void paint();
     let frame = 0;
     const start = performance.now();
     const loop = (now: number) => {
@@ -861,16 +943,31 @@ export function DrawingCanvas(props: Props) {
         // never starts drawing again just before the stage changes.
         const progress = (now - start) / DEMO_DRAW_MS;
         paint(Math.min(1, progress));
-      } else if (arrowReach !== undefined) {
-        const trip = (arrowReach / ARROW_SPEED) * 1000;
-        const elapsed = (now - arrowSince.current) % (trip + ARROW_REST_MS);
-        paint(undefined, Math.min(arrowReach, (elapsed / 1000) * ARROW_SPEED));
+      } else if (latest.current.arrow !== undefined) {
+        // Which leg the arrow is on, and how far along it: each leg takes its length at
+        // ARROW_SPEED, then a rest of ARROW_REST_MS, and after the last leg it goes round again.
+        const legs = latest.current.arrow.legs;
+        const tripMs: number[] = [];
+        let roundMs = 0;
+        for (const leg of legs) {
+          const ms = (pathLength(leg) / ARROW_SPEED) * 1000 + ARROW_REST_MS;
+          tripMs.push(ms);
+          roundMs += ms;
+        }
+        let elapsed = (now - arrowSince.current) % roundMs;
+        let legIndex = 0;
+        while (elapsed >= tripMs[legIndex]) {
+          elapsed -= tripMs[legIndex];
+          legIndex += 1;
+        }
+        const legLength = pathLength(legs[legIndex]);
+        paint(undefined, legIndex, Math.min(legLength, (elapsed / 1000) * ARROW_SPEED));
       }
       frame = requestAnimationFrame(loop);
     };
     frame = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(frame);
-  }, [props.demonstration, arrowReach, props.startDot, props.guide, props.strokes, props.marks, props.glow, paint]);
+  }, [props.demonstration, arrowShown, props.startDot, props.guide, props.strokes, props.marks, props.glow, paint]);
 
   /** Maps a pointer position to drawing units, so a point keeps its place if the canvas is resized. */
   /** Maps a pointer position to drawing units, so a point keeps its place if the canvas is resized. */
@@ -909,7 +1006,7 @@ export function DrawingCanvas(props: Props) {
   useEffect(() => {
     const timer = setInterval(() => {
       if (pointerId.current !== null) latest.current.onInput(Date.now());
-    }, 250);
+    }, HELD_INPUT_MS);
     return () => clearInterval(timer);
   }, []);
 
@@ -1041,7 +1138,7 @@ The measuring is our own code (`lib/geometry.ts`), not a drawing library. A libr
 
 Two files. `geometry.ts` is the measuring kit: lengths, distances, boxes, and the fits used when there is no guide. `evaluation.ts` uses it to apply the rule above.
 
-**What to look for in `geometry.ts`.** `lengthWithin` is the function the scoring leans on. It cuts a path into short pieces and adds up the pieces that lie near another set of paths. It is used both ways round: how much of the figure has drawing near it, and how much of the drawing is near the figure. `boxFit`, `trimmedBox`, `refineFit` and `strokeGroups` are what the four ways of laying a drawing over the figure are built from.
+**What to look for in `geometry.ts`.** `lengthWithin` is the function the scoring leans on. It cuts a path into short pieces and adds up the pieces that lie near another set of paths. It is used both ways round: how much of the figure has drawing near it, and how much of the drawing is near the figure. `boxFit`, `trimmedBox`, `refineFit` and `strokeGroups` are what the four ways of laying a drawing over the figure are built from. `longerSide` and `stretchOnto` are written once here and used by both the fits and the stretched check.
 
 <a id="f-geometry"></a>
 
@@ -1051,6 +1148,7 @@ Two files. `geometry.ts` is the measuring kit: lengths, distances, boxes, and th
 // M20 Geometry. Pure functions on points and paths. Nothing here knows about
 // the canvas, the browser or a drawing library.
 
+import { MEASURE_STEP } from "./constants";
 import type { Fit, Path, Point, Stroke } from "./types";
 
 export interface Box {
@@ -1061,7 +1159,7 @@ export interface Box {
 }
 
 export function toPath(stroke: Stroke): Path {
-  return stroke.points.map(({ x, y }) => ({ x, y }));
+  return stroke.points.map((p) => ({ x: p.x, y: p.y })); // the same points without their times
 }
 
 function dist(a: Point, b: Point): number {
@@ -1098,10 +1196,11 @@ export function distance(p: Point, paths: Path[]): number {
 
 /**
  * Length of the parts of `path` that are within distance d of a path in
- * `others`. The path is cut into pieces no longer than `step`; a piece counts
+ * `others`. The path is cut into pieces no longer than MEASURE_STEP units; a piece counts
  * when its midpoint is within d.
  */
-export function lengthWithin(path: Path, others: Path[], d: number, step = 4): number {
+export function lengthWithin(path: Path, others: Path[], d: number): number {
+  const step = MEASURE_STEP;
   let total = 0;
   for (let i = 1; i < path.length; i++) {
     const a = path[i - 1];
@@ -1132,17 +1231,41 @@ export function boundingBox(paths: Path[]): Box {
   return box;
 }
 
+/** The longer of the box's width and height. */
+export function longerSide(box: Box): number {
+  return Math.max(box.maxX - box.minX, box.maxY - box.minY);
+}
+
+/**
+ * Lays paths over a target box by width and height separately: the left edge
+ * of `box` goes to the target's left edge, its right edge to the target's
+ * right edge, and the same for top and bottom. Unlike boxFit, this can
+ * stretch a drawing, for example a rectangle into a square.
+ */
+export function stretchOnto(paths: Path[], box: Box, target: Box): Path[] {
+  const sx = (target.maxX - target.minX) / (box.maxX - box.minX);
+  const sy = (target.maxY - target.minY) / (box.maxY - box.minY);
+  return paths.map((path) =>
+    path.map((p) => ({
+      x: target.minX + (p.x - box.minX) * sx,
+      y: target.minY + (p.y - box.minY) * sy,
+    })),
+  );
+}
+
 export function diagonal(box: Box): number {
   return Math.hypot(box.maxX - box.minX, box.maxY - box.minY);
 }
 
 /** The move and uniform scale that lay `box` over `target`: centres together, longer sides equal. */
 export function boxFit(box: Box, target: Box): Fit {
-  const longer = Math.max(box.maxX - box.minX, box.maxY - box.minY);
-  const targetLonger = Math.max(target.maxX - target.minX, target.maxY - target.minY);
-  const scale = longer > 0 ? targetLonger / longer : 1;
+  const longer = longerSide(box);
+  let scale = 1; // a single point cannot be scaled; it is only moved
+  if (longer > 0) {
+    scale = longerSide(target) / longer;
+  }
   return {
-    scale,
+    scale: scale,
     dx: (target.minX + target.maxX) / 2 - ((box.minX + box.maxX) / 2) * scale,
     dy: (target.minY + target.maxY) / 2 - ((box.minY + box.maxY) / 2) * scale,
   };
@@ -1162,10 +1285,16 @@ export function trimmedBox(points: Point[], trim: number): Box {
 
 export const IDENTITY: Fit = { scale: 1, dx: 0, dy: 0 };
 
-export const apply = (fit: Fit, p: Point): Point => ({ x: p.x * fit.scale + fit.dx, y: p.y * fit.scale + fit.dy });
-export const applyAll = (fit: Fit, paths: Path[]): Path[] => paths.map((path) => path.map((p) => apply(fit, p)));
+export function apply(fit: Fit, p: Point): Point {
+  return { x: p.x * fit.scale + fit.dx, y: p.y * fit.scale + fit.dy };
+}
+export function applyAll(fit: Fit, paths: Path[]): Path[] {
+  return paths.map((path) => path.map((p) => apply(fit, p)));
+}
 /** The Fit that undoes `fit`. */
-export const inverse = (fit: Fit): Fit => ({ scale: 1 / fit.scale, dx: -fit.dx / fit.scale, dy: -fit.dy / fit.scale });
+export function inverse(fit: Fit): Fit {
+  return { scale: 1 / fit.scale, dx: -fit.dx / fit.scale, dy: -fit.dy / fit.scale };
+}
 
 /** Points along the paths, no more than `step` apart. */
 export function sample(paths: Path[], step: number): Point[] {
@@ -1349,14 +1478,15 @@ export function biggestGroup(groups: Path[][]): Path[] {
 }
 ```
 
-**What to look for in `evaluation.ts`.** One function, `evaluate`, with no memory: the same strokes always give the same answer. Read it in this order:
+**What to look for in `evaluation.ts`.** `evaluate` has no memory: the same strokes always give the same answer. It reads as five numbered steps, and each rule it uses is a small function of its own:
 
-1. `isValid`: is there anything to judge?
+1. `isValid`: is there anything to judge? If not, `invalidEvaluation`.
 2. `score`: the two shares and the list of missing parts and endpoints, for paths that already lie where they should be compared.
-3. In `evaluate`, the block for stage I: the four fits, the check for a stretched drawing, and the minimum size.
-4. The last lines: complete, passed, and the drawing problems that are allowed at this stage.
+3. `bestFit`, at stage I only: tries the four fits and keeps the best (`better` compares two).
+4. `stretchedScore` and `isTooSmall`, at stage I only: the check for a stretched drawing, and the minimum size.
+5. The last lines of `evaluate`: complete, passed, and the drawing problems that are allowed at this stage.
 
-The three numbers the team will calibrate, `TRACE_TOL`, `PART_COVER` and `MIN_DRAW_SCALE`, are at the top and nowhere else.
+The numbers the team will calibrate, `TRACE_TOL`, `PART_COVER`, `MIN_DRAWN` and `MIN_DRAW_SCALE`, are in `lib/constants.ts` and nowhere else.
 
 <a id="f-evaluation"></a>
 
@@ -1376,15 +1506,19 @@ import {
   distance,
   length,
   lengthWithin,
+  longerSide,
   refineFit,
   sample,
+  stretchOnto,
   strokeGroups,
   toPath,
   trimmedBox,
+  type Box,
 } from "./geometry";
 import {
   GROUP_GAP,
   MIN_DRAW_SCALE,
+  MIN_DRAWN,
   NUDGE_MAX_SCALE,
   NUDGE_REACH,
   PART_COVER,
@@ -1392,7 +1526,7 @@ import {
   TRACE_TOL,
   TRIM_SHARE,
 } from "./constants";
-import type { DrawingProblem, DrawingStage, Evaluation, Figure, Fit, Path, Stroke } from "./types";
+import type { DrawingProblem, DrawingStage, EvalClass, Evaluation, Figure, Fit, Guidance, Path, Point, Stroke } from "./types";
 
 export type Evaluate = (
   strokes: Stroke[],
@@ -1406,7 +1540,12 @@ export function tolerance(figure: Figure): number {
   return (TRACE_TOL / 100) * diagonal(boundingBox(figure.parts));
 }
 
-function isValid(strokes: Stroke[], tol: number): boolean {
+/** The least total length of line an attempt needs to be judged: MIN_DRAWN percent of the figure's diagonal. */
+function minDrawn(figure: Figure): number {
+  return (MIN_DRAWN / 100) * diagonal(boundingBox(figure.parts));
+}
+
+function isValid(strokes: Stroke[], least: number): boolean {
   if (strokes.length === 0) return false;
   for (const s of strokes) {
     if (s.points.length === 0) return false;
@@ -1414,9 +1553,9 @@ function isValid(strokes: Stroke[], tol: number): boolean {
       if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
     }
   }
-  // A tap or a mark shorter than the tolerance is too little to judge.
+  // A tap or a mark shorter than `least` in total is too little to judge.
   const total = strokes.reduce((sum, s) => sum + length(toPath(s)), 0);
-  return total >= tol;
+  return total >= least;
 }
 
 interface Score {
@@ -1438,11 +1577,11 @@ function score(paths: Path[], figure: Figure, tol: number): Score {
     const covered = lengthWithin(part, paths, tol);
     figureLength += partLength;
     figureCovered += covered;
-    if (covered < (PART_COVER / 100) * partLength) found.push({ kind: "missedPart", index });
+    if (covered < (PART_COVER / 100) * partLength) found.push({ kind: "missedPart", index: index });
   });
 
   figure.endpoints.forEach((endpoint, index) => {
-    if (distance(endpoint, paths) > tol) found.push({ kind: "missedEndpoint", index });
+    if (distance(endpoint, paths) > tol) found.push({ kind: "missedEndpoint", index: index });
   });
 
   // Share of what was drawn that lies on the figure.
@@ -1454,122 +1593,172 @@ function score(paths: Path[], figure: Figure, tol: number): Score {
   return { found, drawn, onFigure, result: 100 * Math.min(drawn, onFigure) };
 }
 
+/** Whether score `a` is better than score `b`: fewer missing parts first, then a higher result. */
+function better(a: Score, b: Score): boolean {
+  if (a.found.length !== b.found.length) {
+    return a.found.length < b.found.length;
+  }
+  return a.result > b.result;
+}
+
+/** A way of laying the drawing over the figure, with the score it gives. */
+interface ScoredFit {
+  fit: Fit;
+  score: Score;
+}
+
+/**
+ * With no guide, where and how big the child drew does not matter: the whole
+ * drawing is moved and uniformly scaled onto the figure before it is scored.
+ * Four ways of laying it over the figure are tried, and the one that scores
+ * best is kept:
+ *  1. by its bounding box, exactly as the SRS states it;
+ *  2. by its trimmed box (the box of the bulk of the drawing), so that a
+ *     short stray mark or a line that runs on past a corner does not throw
+ *     everything off;
+ *  3. the second, nudged a little (at most 5% in size and one tolerance in
+ *     position) towards the closest fit;
+ *  4. by the box of the biggest group of strokes only, so that a long line or
+ *     a second shape drawn away from the main drawing does not stretch the
+ *     box. The other strokes are still scored, so they still count as off the
+ *     shape. This fit only wins when it finds fewer missing parts (or as
+ *     many, with a higher result), so it changes nothing else.
+ */
+function bestFit(drawing: Path[], points: Point[], figure: Figure, tol: number): ScoredFit {
+  const figureBox = boundingBox(figure.parts);
+  const byBulk = boxFit(trimmedBox(points, TRIM_SHARE / 100), figureBox);
+  const candidates: Fit[] = [
+    boxFit(boundingBox(drawing), figureBox),
+    byBulk,
+    refineFit(points, sample(figure.parts, SAMPLE_STEP), byBulk, NUDGE_REACH * tol, NUDGE_MAX_SCALE, tol),
+  ];
+  const gap = (GROUP_GAP / 100) * longerSide(boundingBox(drawing));
+  const groups = strokeGroups(drawing, gap);
+  if (groups.length > 1) {
+    candidates.push(boxFit(boundingBox(biggestGroup(groups)), figureBox));
+  }
+
+  let best: ScoredFit = { fit: candidates[0], score: score(applyAll(candidates[0], drawing), figure, tol) };
+  for (let i = 1; i < candidates.length; i++) {
+    const other = score(applyAll(candidates[i], drawing), figure, tol);
+    if (better(other, best.score)) {
+      best = { fit: candidates[i], score: other };
+    }
+  }
+  return best;
+}
+
+/**
+ * If parts seem to be missing, checks whether the drawing is the right shape
+ * pulled out of proportion, such as a rectangle for a square. Laid over the
+ * figure by width and height separately, such a drawing has every part.
+ * Returns the score of the stretched drawing if it has every part, or null.
+ */
+function stretchedScore(drawing: Path[], points: Point[], figure: Figure, tol: number): Score | null {
+  const figureBox = boundingBox(figure.parts);
+  const boxes: Box[] = [trimmedBox(points, TRIM_SHARE / 100), boundingBox(drawing)];
+  for (const box of boxes) {
+    const flat = box.maxX - box.minX === 0 || box.maxY - box.minY === 0;
+    if (flat) {
+      continue; // a straight line cannot be stretched into a shape
+    }
+    const asPulled = score(stretchOnto(drawing, box, figureBox), figure, tol);
+    if (asPulled.found.length === 0) {
+      return asPulled;
+    }
+  }
+  return null;
+}
+
+/** With no guide, a drawing smaller than MIN_DRAW_SCALE of the figure is a speck, not a drawing of the shape. */
+function isTooSmall(drawing: Path[], figure: Figure): boolean {
+  const longer = longerSide(boundingBox(drawing));
+  const figureLonger = longerSide(boundingBox(figure.parts));
+  return longer < (MIN_DRAW_SCALE / 100) * figureLonger;
+}
+
+/** The result for input too small or broken to judge. */
+function invalidEvaluation(guidance: Guidance): Evaluation {
+  return { class: "invalid", guidance: guidance, result: 0, passed: false, problems: [], drawn: 0, onFigure: 0, fit: IDENTITY };
+}
+
+/**
+ * Scores an attempt, in five steps:
+ *  1. input too small or broken to judge is "invalid";
+ *  2. with a guide, the drawing is scored where it is;
+ *     with no guide, it is first laid over the figure by the best fit;
+ *  3. with no guide, a drawing with parts missing may be a stretched version of the shape;
+ *  4. with no guide, a drawing may be too small;
+ *  5. the problems found are listed, and the attempt passes if it is complete
+ *     and its result reaches the pass mark.
+ */
 export const evaluate: Evaluate = (strokes, figure, stage, allowed, stagePass) => {
   if (figure.parts.length === 0) throw new Error("emptyFigure");
-  const guidance = stage === "I" ? "independent" : "assisted";
+  let guidance: Guidance = "assisted";
+  if (stage === "I") {
+    guidance = "independent";
+  }
   const tol = tolerance(figure);
 
-  if (!isValid(strokes, tol)) {
-    return {
-      class: "invalid",
-      guidance,
-      result: 0,
-      passed: false,
-      problems: [],
-      drawn: 0,
-      onFigure: 0,
-      fit: IDENTITY,
-    };
+  // 1. Something to judge?
+  if (!isValid(strokes, minDrawn(figure))) {
+    return invalidEvaluation(guidance);
   }
 
-  const original = strokes.map(toPath);
+  // 2. Score the drawing: where it is, or laid over the figure.
+  const drawing = strokes.map(toPath);
   let fit: Fit = IDENTITY;
-  let best = score(original, figure, tol);
-  let tooSmall = false;
+  let best = score(drawing, figure, tol);
   let stretched = false;
-
+  let tooSmall = false;
   if (stage === "I") {
-    // With no guide, where and how big the child drew does not matter: the
-    // whole drawing is moved and uniformly scaled onto the figure before it
-    // is scored. Four ways of laying it over the figure are tried, and the
-    // one that scores best is kept:
-    //  1. by its bounding box, exactly as the SRS states it;
-    //  2. by the box of the bulk of the drawing, so that a short stray mark or
-    //     a line that runs on past a corner does not throw everything off;
-    //  3. the second, nudged a little (at most 5% in size and one tolerance
-    //     in position) towards the closest fit.
-    //  4. by the box of the biggest group of strokes only, so that a long line
-    //     or a second shape drawn away from the main drawing does not stretch
-    //     the box. The other strokes are still scored, so they still count as
-    //     off the shape. This fit only wins when it finds fewer missing parts
-    //     (or as many, with a higher result), so it changes nothing else.
-    const figureBox = boundingBox(figure.parts);
-    const points = sample(original, SAMPLE_STEP);
-    const byBulk = boxFit(trimmedBox(points, TRIM_SHARE / 100), figureBox);
-    const candidates = [
-      boxFit(boundingBox(original), figureBox),
-      byBulk,
-      refineFit(points, sample(figure.parts, SAMPLE_STEP), byBulk, NUDGE_REACH * tol, NUDGE_MAX_SCALE, tol),
-    ];
-    const wholeBox = boundingBox(original);
-    const wholeLonger = Math.max(wholeBox.maxX - wholeBox.minX, wholeBox.maxY - wholeBox.minY);
-    const groups = strokeGroups(original, (GROUP_GAP / 100) * wholeLonger);
-    if (groups.length > 1) {
-      candidates.push(boxFit(boundingBox(biggestGroup(groups)), figureBox));
-    }
-    const better = (a: Score, b: Score) =>
-      a.found.length !== b.found.length ? a.found.length < b.found.length : a.result > b.result;
+    const points = sample(drawing, SAMPLE_STEP);
+    const chosen = bestFit(drawing, points, figure, tol);
+    fit = chosen.fit;
+    best = chosen.score;
 
-    fit = candidates[0];
-    best = score(applyAll(fit, original), figure, tol);
-    for (const candidate of candidates.slice(1)) {
-      const other = score(applyAll(candidate, original), figure, tol);
-      if (better(other, best)) {
-        fit = candidate;
-        best = other;
-      }
-    }
-
-    // If parts seem to be missing, check whether the drawing is the right
-    // shape pulled out of proportion, such as a rectangle for a square. Laid
-    // over the figure by width and height separately, such a drawing has
-    // every part. Then nothing is missing: the drawing is stretched, and the
-    // child is told that, not shown a glow beside lines they did draw.
+    // 3. Parts missing only because the shape is pulled out of proportion?
     if (best.found.length > 0) {
-      for (const box of [trimmedBox(points, TRIM_SHARE / 100), boundingBox(original)]) {
-        const w = box.maxX - box.minX;
-        const h = box.maxY - box.minY;
-        if (w === 0 || h === 0) continue;
-        const sx = (figureBox.maxX - figureBox.minX) / w;
-        const sy = (figureBox.maxY - figureBox.minY) / h;
-        const pulled = original.map((path) =>
-          path.map((p) => ({
-            x: figureBox.minX + (p.x - box.minX) * sx,
-            y: figureBox.minY + (p.y - box.minY) * sy,
-          })),
-        );
-        const asPulled = score(pulled, figure, tol);
-        if (asPulled.found.length === 0) {
-          stretched = true;
-          best = { ...best, found: [], onFigure: asPulled.onFigure };
-          break;
-        }
+      const asPulled = stretchedScore(drawing, points, figure, tol);
+      if (asPulled !== null) {
+        stretched = true;
+        // Nothing is missing: the child is told "stretched", not shown a glow beside lines they did draw.
+        best = { found: [], drawn: best.drawn, onFigure: asPulled.onFigure, result: best.result };
       }
     }
 
-    // It must still be a real drawing of the shape, not a speck.
-    const box = boundingBox(original);
-    const longer = Math.max(box.maxX - box.minX, box.maxY - box.minY);
-    const figureLonger = Math.max(figureBox.maxX - figureBox.minX, figureBox.maxY - figureBox.minY);
-    tooSmall = longer < (MIN_DRAW_SCALE / 100) * figureLonger;
+    // 4. Big enough to be a drawing of the shape?
+    tooSmall = isTooSmall(drawing, figure);
   }
 
-  const found = [...best.found];
+  // 5. The problems, and the verdict.
+  const found: DrawingProblem[] = best.found.slice();
   const complete = found.length === 0 && !tooSmall && !stretched;
-  if (stretched) found.push({ kind: "stretched", index: 0 });
-  if (tooSmall) found.push({ kind: "tooSmall", index: 0 });
-  if (100 * best.onFigure < stagePass) found.push({ kind: "offFigure", index: 0 });
+  if (stretched) {
+    found.push({ kind: "stretched", index: 0 });
+  }
+  if (tooSmall) {
+    found.push({ kind: "tooSmall", index: 0 });
+  }
+  if (100 * best.onFigure < stagePass) {
+    found.push({ kind: "offFigure", index: 0 });
+  }
+  // Only the problems the team predefined for this stage are reported.
+  const reported = found.filter((d) => allowed.some((a) => a.kind === d.kind && a.index === d.index));
 
+  let evalClass: EvalClass = "incomplete";
+  if (complete) {
+    evalClass = "complete";
+  }
   return {
-    class: complete ? "complete" : "incomplete",
-    guidance,
+    class: evalClass,
+    guidance: guidance,
     result: best.result,
     passed: complete && best.result >= stagePass,
-    // Only the problems the team predefined for this stage are reported.
-    problems: found.filter((d) => allowed.some((a) => a.kind === d.kind && a.index === d.index)),
+    problems: reported,
     drawn: best.drawn,
     onFigure: best.onFigure,
-    fit,
+    fit: fit,
   };
 };
 ```
@@ -1601,10 +1790,22 @@ It also keeps `seen`, the list of drawing problems noticed along the way. A draw
 
 import { MAX_HINTS } from "./constants";
 import type { Evaluate } from "./evaluation";
-import type { DrawingProblem, DrawingStage, Evaluation, Figure, Observed, Stroke } from "./types";
+import type { DrawingProblem, DrawingProblemKind, DrawingStage, Evaluation, Figure, Observed, Stroke } from "./types";
 
 export type Outcome = "open" | "passed" | "notPassed" | "invalid" | "interrupted";
 
+/** Everything an attempt needs to know when it starts. */
+export interface AttemptSetup {
+  stage: DrawingStage;
+  figure: Figure;
+  /** The drawing problems that may be reported at this stage. */
+  allowed: DrawingProblem[];
+  /** The pass mark (STAGE_PASS). */
+  stagePass: number;
+  /** The pause, in seconds, after which an attempt that has not passed gets a hint or ends (ATTEMPT_IDLE). */
+  attemptIdle: number;
+  evaluate: Evaluate;
+}
 
 const same = (a: DrawingProblem, b: DrawingProblem) => a.kind === b.kind && a.index === b.index;
 
@@ -1621,22 +1822,20 @@ export class Attempt {
   private hintAt = 0;
   private strokesAtHint = 0;
 
-  constructor(
-    readonly lesson: string,
-    readonly stage: DrawingStage,
-    private figure: Figure,
-    private allowed: DrawingProblem[],
-    private stagePass: number,
-    /** Seconds. */
-    private attemptIdle: number,
-    private evaluate: Evaluate,
-  ) {}
+  readonly stage: DrawingStage;
+  private setup: AttemptSetup;
+
+  constructor(setup: AttemptSetup) {
+    this.setup = setup;
+    this.stage = setup.stage;
+  }
 
   /** Called at each stylus lift. Evaluates all strokes so far; a pass ends the attempt at once. */
   addStroke(stroke: Stroke, now: number): void {
     if (this.outcome !== "open") throw new Error("attemptEnded");
     this.strokes.push(stroke);
-    this.last = this.evaluate(this.strokes, this.figure, this.stage, this.allowed, this.stagePass);
+    const s = this.setup;
+    this.last = s.evaluate(this.strokes, s.figure, s.stage, s.allowed, s.stagePass);
     // Something drawn off the figure is noted at every lift. A missed part or
     // endpoint, or a drawing that is still small, is not: the child may simply
     // not have finished yet.
@@ -1667,7 +1866,7 @@ export class Attempt {
    */
   checkIdle(now: number, lastInputAt: number): boolean {
     if (this.outcome !== "open" || this.strokes.length === 0 || this.last === null) return false;
-    if (now - Math.max(lastInputAt, this.hintAt) < this.attemptIdle * 1000) return false;
+    if (now - Math.max(lastInputAt, this.hintAt) < this.setup.attemptIdle * 1000) return false;
     if (this.last.class === "invalid") {
       this.end("invalid", now);
       return false;
@@ -1706,7 +1905,7 @@ export class Attempt {
     this.endedAt = now;
   }
 
-  private note(observedNow: DrawingProblem[], kinds: DrawingProblem["kind"][]): void {
+  private note(observedNow: DrawingProblem[], kinds: DrawingProblemKind[]): void {
     for (const entry of this.seen) {
       if (kinds.includes(entry.problem.kind)) {
         entry.corrected = !observedNow.some((d) => same(d, entry.problem));
@@ -1732,7 +1931,7 @@ The state and the rules are those of SRS Section 9.2. In order, after each attem
 
 | What happened | What the lesson does |
 | --- | --- |
-| The drawing passes, at trace or corners | Saves it, moves to the next stage, resets the stage's counts. |
+| The drawing passes, at trace or corners | Saves it and moves to the next stage. The streak and the results compared for "improving" start again; the stage's failed and counted attempts and its extension are kept for that stage, so a stage entered again continues from where it was (SRS BR-002). |
 | The drawing passes with no guide | Saves it and completes the lesson. No other lesson starts. |
 | It does not pass, a part or endpoint is missing, and the pause runs out | A hint: the missing part glows, the drawing stays, and the pause starts again. At most two in an attempt, the second only if the child drew after the first. Nothing is counted yet. |
 | The attempt is invalid or interrupted | Starts a new attempt. Nothing is counted. An interrupted attempt (the browser cuts the contact off, or the adult leaves) is saved, marked interrupted. |
@@ -1744,7 +1943,7 @@ The state and the rules are those of SRS Section 9.2. In order, after each attem
 
 "Improving" means the average of the last `IMPROVE_WINDOW` results is at least 5 points above the average of the same number of results before them.
 
-A suggestion that the adult declines resets the streak. One that is accepted moves to the earlier stage the adult picks. One that is never answered stays pending and is recorded as ignored if a pass or the end of the lesson clears it.
+A suggestion that the adult declines resets the streak. One that is accepted moves to the earlier stage the adult picks, with the counts that stage already had in this lesson. One that is never answered stays pending and is recorded as ignored if a pass or the end of the lesson clears it.
 
 ### What happens at a stylus lift
 
@@ -1815,12 +2014,82 @@ export function improving(history: number[], window: number): boolean {
 
 - **The fields at the top** are the state of SRS Section 9.2. Each comment gives the SRS's letter: `failed` is n_f, `streak` is k, `history` is H, and so on.
 - **`select`** starts a lesson for a child, with the child's settings as they are at that moment. A later change to the settings does not reach a lesson already running.
-- **`addStroke`** passes the stroke to the attempt. On a pass it saves the attempt and moves to the next stage, or completes the lesson.
+- **`addStroke`** passes the stroke to the attempt. On a pass it saves the attempt and moves to the next stage (`stages.next`), or completes the lesson.
 - **`tick`** is called twice a second with the time of the child's last input. It lets the attempt notice a pause, then handles the lesson's own idle check-in and idle end.
 - **`afterFailedAttempt`** is the transition table of the SRS, in the table's order: end at the limit, or grant the extension, or offer a suggestion, or start a new attempt.
+- **`enterStage`** keeps the counts of the stage being left and picks up those of the stage entered, so a stage entered again continues from where it was.
 - **`keep`** wraps every save, so a save that fails never stops the lesson.
 
 Every one of these returns a `Report`, or changes the state the screen reads. The class never touches the screen.
+
+`stages.ts` holds the stages in order, with their names, and answers "which stage comes next" and "which stages come before this one". Lesson Control, the Lesson ready screen, the progress trail, the go-back card and the practice history all read it, so a stage is renamed or added in one place.
+
+<a id="f-stages"></a>
+
+`src/lib/stages.ts`
+
+```ts
+// The stages of a lesson, in order, with their names. Every other file reads
+// the order and the names from here, so a stage is renamed, or a new one
+// added, in this one place.
+
+import type { DrawingStage, Stage } from "./types";
+
+/** One stage of a lesson, as the screens show it. */
+export interface StageInfo {
+  id: Stage;
+  /** The step number the adult sees: 0 for the demonstration, then 1, 2 and 3. */
+  number: number;
+  name: string;
+}
+
+/** Every stage, in the order a lesson goes through them. */
+export const STAGES: StageInfo[] = [
+  { id: "D", number: 0, name: "Watch" },
+  { id: "T", number: 1, name: "Full outline" },
+  { id: "E", number: 2, name: "Endpoints only" },
+  { id: "I", number: 3, name: "On my own" },
+];
+
+/** The stages where the child draws, in order (every stage except the demonstration). */
+export const DRAWING_STAGES: DrawingStage[] = ["T", "E", "I"];
+
+/** The position of a stage in the lesson: 0 for the demonstration, 3 for the last. */
+export function position(stage: Stage): number {
+  for (let i = 0; i < STAGES.length; i++) {
+    if (STAGES[i].id === stage) {
+      return i;
+    }
+  }
+  throw new Error("unknownStage");
+}
+
+export function info(stage: Stage): StageInfo {
+  return STAGES[position(stage)];
+}
+
+/** Of two stages, the one further into the lesson. */
+export function later(a: Stage, b: Stage): Stage {
+  if (position(a) >= position(b)) {
+    return a;
+  }
+  return b;
+}
+
+/** The drawing stage after this one, or null after the last. */
+export function next(stage: DrawingStage): DrawingStage | null {
+  const index = DRAWING_STAGES.indexOf(stage);
+  if (index === DRAWING_STAGES.length - 1) {
+    return null;
+  }
+  return DRAWING_STAGES[index + 1];
+}
+
+/** The drawing stages before this one, first stage first. Empty for the first drawing stage. */
+export function earlier(stage: DrawingStage): DrawingStage[] {
+  return DRAWING_STAGES.slice(0, DRAWING_STAGES.indexOf(stage));
+}
+```
 
 <a id="f-control"></a>
 
@@ -1832,55 +2101,92 @@ Every one of these returns a `Report`, or changes the state the screen reads. Th
 // offers a go-back suggestion, grants its one extension or ends.
 // It has no UI and no timers of its own: the screen calls addStroke at each
 // stylus lift and tick twice a second (every TICK_MS = 500 ms).
+// Every attempt and the lesson itself are saved through the RecordStore.
 
 import { Attempt } from "./attempt";
 import * as catalogue from "./catalogue";
 import { evaluate as realEvaluate, type Evaluate } from "./evaluation";
 import { improving } from "./improvement";
 import type { RecordStore } from "./records";
-import type { DrawingStage, Ending, Evaluation, Report, Settings, Stage, Stroke } from "./types";
+import { copySettings, defaults } from "./settings";
+import * as stages from "./stages";
+import type { DrawingStage, Ending, NewAttempt, Report, Settings, Stage, Stroke, SuggestionResponse } from "./types";
 
 export type Status = "noLesson" | "active" | "suggested" | "ended";
 
-const ORDER: Stage[] = ["D", "T", "E", "I"];
-const later = (a: Stage, b: Stage): Stage => (ORDER.indexOf(a) >= ORDER.indexOf(b) ? a : b);
 const NOTHING: Report = { feedback: [], problems: [] };
 
+/** What the lesson needs from outside. Tests replace the records, the scoring and the clock. */
 export interface Deps {
+  /** Where the attempt and lesson records are saved. */
   records: RecordStore;
-  /** Tests replace these to give each attempt's result and the time directly. */
+  /** Gives each attempt's result. Left out, the real scoring is used. */
   evaluate?: Evaluate;
+  /** The time in milliseconds. Left out, Date.now is used. */
   now?: () => number;
 }
 
+/**
+ * The counts that belong to one drawing stage of the lesson. They are kept for
+ * each stage, so a stage entered again (after the adult accepts a go-back)
+ * continues from where it was (SRS BR-002, Section 9.2).
+ */
+interface StageCounts {
+  failed: number;
+  evaluable: number;
+  extended: boolean;
+  sinceExtension: number;
+}
+
+function zeroCounts(): StageCounts {
+  return { failed: 0, evaluable: 0, extended: false, sinceExtension: 0 };
+}
+
 export class LessonControl {
-  status: Status = "noLesson"; // q
-  lessonId = ""; // l (the lesson)
-  learner = ""; // p
-  stage: Stage = "D"; // l (the stage)
-  furthest: Stage = "D"; // f
-  failed = 0; // n_f: failed attempts at this stage
-  evaluable = 0; // n_a: counted attempts at this stage
-  streak = 0; // k: failed attempts in a row
-  history: number[] = []; // H: results of the counted attempts at this stage
-  suggestionPending = false; // s
-  extended = false; // z
-  sinceExtension = 0; // x
-  settings!: Settings;
+  // The letters are the MIS names (M04) of the same state variables.
+  /** q: whether a lesson is running, waiting on a suggestion, or over. */
+  status: Status = "noLesson";
+  /** l: the lesson. */
+  lessonId = "";
+  /** p: the learner practising. */
+  learner = "";
+  /** l: the stage the child is at. */
+  stage: Stage = "D";
+  /** f: the furthest stage reached in this lesson. */
+  furthest: Stage = "D";
+  /** n_f: failed attempts at this stage. */
+  failed = 0;
+  /** n_a: counted (evaluable) attempts at this stage. */
+  evaluable = 0;
+  /** k: failed attempts in a row. Starts again at 0 whenever the stage changes. */
+  streak = 0;
+  /** H: the results of the counted attempts since this stage was entered. */
+  history: number[] = [];
+  /** s: whether a go-back suggestion is waiting for the adult. */
+  suggestionPending = false;
+  /** z: whether this stage's one extension has been granted. */
+  extended = false;
+  /** x: counted attempts made since the extension was granted. */
+  sinceExtension = 0;
+  /** set: the adult's values, read once when the lesson starts. */
+  settings: Settings;
+  /** The attempt in progress, or null between attempts and after the lesson. */
   attempt: Attempt | null = null;
   ending: Ending = "inProgress";
   /** Whether the idle check-in is showing. */
   prompted = false;
-  /** The evaluation of the attempt that ended last, for the demo panel. */
-  lastFinal: Evaluation | null = null;
+  /** The attempt that ended last, for the screen and the demo panel. */
+  lastAttempt: Attempt | null = null;
   /** How many records could not be saved, for example because the browser's storage is full. */
   unsaved = 0;
 
   private startAt: DrawingStage = "T";
   private recordId = "";
   private suggestionIndex = 0;
-  private activityBase = 0;
   private records: RecordStore;
+  private activityBase = 0;
+  /** The counts of the drawing stages the child has left, kept for a return. */
+  private savedCounts: Record<DrawingStage, StageCounts> = { T: zeroCounts(), E: zeroCounts(), I: zeroCounts() };
   private evaluate: Evaluate;
   private now: () => number;
 
@@ -1897,6 +2203,7 @@ export class LessonControl {
     } else {
       this.now = Date.now;
     }
+    this.settings = defaults(); // replaced by the adult's values in select()
   }
 
   /**
@@ -1906,27 +2213,35 @@ export class LessonControl {
    */
   select(learner: string, lessonId: string, start: Stage, settings: Settings): void {
     catalogue.lesson(lessonId); // throws unknownLesson
-    if (this.status === "active" || this.status === "suggested") this.stop();
+    if (this.isRunning()) {
+      this.stop();
+    }
     this.learner = learner;
     this.lessonId = lessonId;
-    this.settings = { ...settings };
-    this.startAt = start === "D" ? "T" : start;
+    this.settings = copySettings(settings); // a copy, so a later change on screen does not reach this lesson
+    if (start === "D") {
+      this.startAt = "T";
+    } else {
+      this.startAt = start;
+    }
     this.stage = "D";
     this.furthest = start;
     this.status = "active";
     this.ending = "inProgress";
-    this.lastFinal = null;
+    this.lastAttempt = null;
     this.attempt = null;
-    this.resetStage();
+    this.savedCounts = { T: zeroCounts(), E: zeroCounts(), I: zeroCounts() };
+    this.loadCounts(zeroCounts());
+    this.resetForNewStage();
     const recordId = this.keep(() => this.records.startLesson(learner, lessonId, start));
-    if (recordId === undefined || recordId === null) {
+    if (recordId === undefined) {
       this.recordId = ""; // saving failed; the lesson still runs
     } else {
       this.recordId = recordId;
     }
   }
 
-  /** The child continues after the demonstration. */
+  /** The demonstration has played: practice starts at the chosen stage. */
   beginPractice(): void {
     if (this.status !== "active" || this.stage !== "D") throw new Error("notAtDemonstration");
     this.enterStage(this.startAt);
@@ -1940,17 +2255,18 @@ export class LessonControl {
     if (attempt.outcome !== "passed") return NOTHING;
 
     const stage = attempt.stage;
-    this.lastFinal = attempt.last;
+    this.lastAttempt = attempt;
     this.save(attempt, "passed");
     this.keep(() => this.records.recordPass(this.recordId, stage));
     this.evaluable += 1;
-    this.clearSuggestion("ignored");
+    this.clearSuggestion("ignored"); // a pass answers a pending suggestion: it is no longer needed
 
-    if (stage === "I") {
+    const nextStage = stages.next(stage);
+    if (nextStage === null) {
       this.finish("completed");
       return { feedback: ["lessonComplete"], problems: [] };
     }
-    this.enterStage(stage === "T" ? "E" : "I");
+    this.enterStage(nextStage);
     return { feedback: ["stagePassed"], problems: [] };
   }
 
@@ -2004,31 +2320,32 @@ export class LessonControl {
     if (!this.isRunning() || this.attempt === null) return;
     if (this.attempt.strokes.length > 0) {
       this.attempt.interrupt(this.now());
+      this.lastAttempt = this.attempt;
       this.save(this.attempt, "interrupted");
     }
     this.newAttempt();
   }
 
   /** The adult answers a go-back suggestion. Accepting needs an earlier stage. */
-  answerSuggestion(accept: boolean, stage?: DrawingStage): void {
+  answerSuggestion(accept: boolean, stage: DrawingStage | null): void {
     if (!this.suggestionPending) throw new Error("noSuggestion");
     if (!accept) {
       this.clearSuggestion("declined");
       this.streak = 0; // a new suggestion needs a whole new streak
       return;
     }
-    if (stage === undefined || ORDER.indexOf(stage) >= ORDER.indexOf(this.stage)) {
+    if (stage === null || stages.position(stage) >= stages.position(this.stage)) {
       throw new Error("notEarlierStage");
     }
     this.clearSuggestion("accepted", stage);
-    this.interruptOpenAttempt();
+    this.dropOpenAttempt();
     this.enterStage(stage);
   }
 
   /** The adult leaves the lesson. It ends as unfinished. */
   stop(): void {
     if (!this.isRunning()) return;
-    this.interruptOpenAttempt();
+    this.dropOpenAttempt();
     this.finish("unfinished");
   }
 
@@ -2036,28 +2353,40 @@ export class LessonControl {
 
   private afterFailedAttempt(attempt: Attempt): Report {
     const s = this.settings;
-    this.lastFinal = attempt.last;
+    const evaluation = attempt.last;
+    if (evaluation === null) throw new Error("notEvaluated"); // an attempt that did not pass was evaluated
+    this.lastAttempt = attempt;
     this.save(attempt, "notPassed");
     this.evaluable += 1;
     this.failed += 1;
     this.streak += 1;
-    this.history.push(attempt.last!.result);
-    if (this.extended) this.sinceExtension += 1;
+    this.history.push(evaluation.result);
+    if (this.extended) {
+      this.sinceExtension += 1;
+    }
 
+    const notCorrected = attempt.seen.filter((o) => !o.corrected);
     const report: Report = {
       feedback: ["keepTrying"], // the effort is acknowledged first (NFR-UX-016)
-      problems: attempt.seen.filter((o) => !o.corrected).map((o) => o.problem),
+      problems: notCorrected.map((o) => o.problem),
     };
     const isImproving = improving(this.history, s.improveWindow);
     const atCap = this.evaluable >= s.attemptLimitMax;
 
     // The first rule that holds applies, in this order (SRS Table "Guided lesson state transitions").
-    const endAtLimit = this.extended
-      ? this.sinceExtension >= s.attemptExtension || atCap
-      : this.failed >= s.attemptLimit && (!isImproving || atCap);
+    let endAtLimit: boolean;
+    if (this.extended) {
+      endAtLimit = this.sinceExtension >= s.attemptExtension || atCap;
+    } else {
+      endAtLimit = this.failed >= s.attemptLimit && (!isImproving || atCap);
+    }
 
     if (endAtLimit) {
-      this.finish(atCap ? "endedAtMax" : "endedAtLimit");
+      if (atCap) {
+        this.finish("endedAtMax");
+      } else {
+        this.finish("endedAtLimit");
+      }
       report.feedback.push("lessonEnded");
       return report;
     }
@@ -2065,25 +2394,22 @@ export class LessonControl {
       this.extended = true; // granted once per stage
       this.sinceExtension = 0;
       this.keep(() => this.records.recordExtension(this.recordId));
-    } else if (
-      this.status === "active" &&
-      !this.suggestionPending &&
-      (this.stage === "E" || this.stage === "I") &&
-      this.streak >= s.failStreak &&
-      !isImproving
-    ) {
+    } else if (this.status === "active" && !this.suggestionPending && this.canSuggest() && this.streak >= s.failStreak && !isImproving) {
       // The stage does not change; the child keeps practising while it is pending.
       this.suggestionPending = true;
       this.status = "suggested";
-      const index = this.keep(() => this.records.offerSuggestion(this.recordId, this.stage as DrawingStage, this.now()));
-      if (index === undefined || index === null) {
-        this.suggestionIndex = 0; // saving failed; the suggestion still shows
-      } else {
-        this.suggestionIndex = index;
-      }
+      this.recordSuggestion();
     }
     this.newAttempt();
     return report;
+  }
+
+  /** A go-back can only be suggested where there is an earlier drawing stage to go back to. */
+  private canSuggest(): boolean {
+    if (this.stage === "D") {
+      return false;
+    }
+    return stages.earlier(this.stage).length > 0;
   }
 
   // ----- helpers -----
@@ -2106,39 +2432,54 @@ export class LessonControl {
     return this.status === "active" || this.status === "suggested";
   }
 
-  private resetStage(): void {
-    this.failed = 0;
-    this.evaluable = 0;
+  /** The streak, the history and the idle clocks start again whenever the stage changes. */
+  private resetForNewStage(): void {
     this.streak = 0;
     this.history = [];
     this.suggestionPending = false;
-    this.extended = false;
-    this.sinceExtension = 0;
     this.prompted = false;
     this.activityBase = this.now();
   }
 
   private enterStage(stage: DrawingStage): void {
+    // Keep the counts of the stage being left, and pick up those of the stage entered.
+    if (this.stage !== "D") {
+      this.savedCounts[this.stage] = {
+        failed: this.failed,
+        evaluable: this.evaluable,
+        extended: this.extended,
+        sinceExtension: this.sinceExtension,
+      };
+    }
     this.stage = stage;
-    this.furthest = later(this.furthest, stage);
-    this.resetStage();
+    this.furthest = stages.later(this.furthest, stage);
+    this.loadCounts(this.savedCounts[stage]);
+    this.resetForNewStage();
     this.newAttempt();
   }
 
-  private newAttempt(): void {
-    const stage = this.stage as DrawingStage;
-    this.attempt = new Attempt(
-      this.lessonId,
-      stage,
-      catalogue.lesson(this.lessonId).figure,
-      catalogue.problems(this.lessonId, stage),
-      this.settings.stagePass,
-      this.settings.attemptIdle,
-      this.evaluate,
-    );
+  private loadCounts(counts: StageCounts): void {
+    this.failed = counts.failed;
+    this.evaluable = counts.evaluable;
+    this.extended = counts.extended;
+    this.sinceExtension = counts.sinceExtension;
   }
 
-  private interruptOpenAttempt(): void {
+  private newAttempt(): void {
+    if (this.stage === "D") throw new Error("notAtDrawingStage");
+    const stage = this.stage;
+    this.attempt = new Attempt({
+      stage: stage,
+      figure: catalogue.lesson(this.lessonId).figure,
+      allowed: catalogue.problems(this.lessonId, stage),
+      stagePass: this.settings.stagePass,
+      attemptIdle: this.settings.attemptIdle,
+      evaluate: this.evaluate,
+    });
+  }
+
+  /** Ends an attempt in progress as interrupted, for example when the adult leaves. It is kept apart and not counted. */
+  private dropOpenAttempt(): void {
     if (this.attempt !== null && this.attempt.outcome === "open" && this.attempt.strokes.length > 0) {
       this.attempt.interrupt(this.now());
       this.save(this.attempt, "interrupted");
@@ -2146,23 +2487,45 @@ export class LessonControl {
     this.attempt = null;
   }
 
-  private clearSuggestion(response: "accepted" | "declined" | "ignored", stage: DrawingStage | null = null): void {
+  /** Records the suggestion just offered at the current stage. */
+  private recordSuggestion(): void {
+    const from = this.stage;
+    if (from === "D") return; // never happens: canSuggest is false at the demonstration
+    const index = this.keep(() => this.records.offerSuggestion(this.recordId, from, this.now()));
+    if (index === undefined) {
+      this.suggestionIndex = 0; // saving failed; the suggestion still shows
+    } else {
+      this.suggestionIndex = index;
+    }
+  }
+
+  /** Settles a pending suggestion and records how it was answered. */
+  private clearSuggestion(response: SuggestionResponse, stage: DrawingStage | null = null): void {
     if (!this.suggestionPending) return;
     this.keep(() => this.records.answerSuggestion(this.recordId, this.suggestionIndex, response, stage));
     this.suggestionPending = false;
     this.status = "active";
   }
 
+  /** Saves one attempt with its actual strokes, never a corrected shape (BR-004). */
   private save(attempt: Attempt, outcome: "passed" | "notPassed" | "interrupted"): void {
-    const record = {
-      lesson: attempt.lesson,
+    let result: number | null = null;
+    if (outcome !== "interrupted" && attempt.last !== null) {
+      result = attempt.last.result;
+    }
+    let endedAt = this.now();
+    if (attempt.endedAt !== null) {
+      endedAt = attempt.endedAt;
+    }
+    const record: NewAttempt = {
+      lesson: this.lessonId,
       stage: attempt.stage,
-      outcome,
-      result: outcome === "interrupted" ? null : attempt.last!.result,
+      outcome: outcome,
+      result: result,
       problems: attempt.seen,
       settings: this.settings,
-      strokes: attempt.strokes, // the actual strokes, never a corrected shape (BR-004)
-      endedAt: attempt.endedAt!,
+      strokes: attempt.strokes,
+      endedAt: endedAt,
     };
     this.keep(() => this.records.saveAttempt(this.recordId, record));
   }
@@ -2202,22 +2565,30 @@ export interface Feedback {
   colour: string;
 }
 
+// The three colours of a message, so they are chosen in one place.
+/** A step or the lesson is done. */
+const PASSED_COLOUR = "#24735b";
+/** Encouragement: try again, finish it, keep going. */
+const ENCOURAGE_COLOUR = "#5e51b8";
+/** Something about the drawing to fix. */
+const PROBLEM_COLOUR = "#b84a30";
+
 const KINDS: Record<FeedbackKind, Feedback> = {
-  stagePassed: { message: "You did it! Here comes the next one.", image: "🌟", colour: "#24735b" },
-  lessonComplete: { message: "Great practising! Here's your sticker!", image: "🎉", colour: "#24735b" },
-  fillIn: { message: "Great try! Finish where it's glowing!", image: "✨", colour: "#5e51b8" },
-  keepTrying: { message: "Great try! Let's draw it again.", image: "💪", colour: "#5e51b8" },
-  notEvaluable: { message: "Let's try that one again.", image: "✏️", colour: "#5e51b8" },
-  checkIn: { message: "Still drawing? Tap to keep going.", image: "👋", colour: "#5e51b8" },
-  lessonEnded: { message: "Great practising! Here's your sticker!", image: "🌈", colour: "#5e51b8" },
+  stagePassed: { message: "You did it! Here comes the next one.", image: "🌟", colour: PASSED_COLOUR },
+  lessonComplete: { message: "Great practising! Here's your sticker!", image: "🎉", colour: PASSED_COLOUR },
+  fillIn: { message: "Great try! Finish where it's glowing!", image: "✨", colour: ENCOURAGE_COLOUR },
+  keepTrying: { message: "Great try! Let's draw it again.", image: "💪", colour: ENCOURAGE_COLOUR },
+  notEvaluable: { message: "Let's try that one again.", image: "✏️", colour: ENCOURAGE_COLOUR },
+  checkIn: { message: "Still drawing? Tap to keep going.", image: "👋", colour: ENCOURAGE_COLOUR },
+  lessonEnded: { message: "Great practising! Here's your sticker!", image: "🌈", colour: ENCOURAGE_COLOUR },
 };
 
 const PROBLEMS: Record<DrawingProblemKind, Feedback> = {
-  missedPart: { message: "Look where it's glowing.", image: "🧩", colour: "#b84a30" },
-  missedEndpoint: { message: "The line missed a dot.", image: "📍", colour: "#b84a30" },
-  offFigure: { message: "Some lines went away from the shape.", image: "↗️", colour: "#b84a30" },
-  tooSmall: { message: "Try drawing it bigger.", image: "🔍", colour: "#b84a30" },
-  stretched: { message: "Try making it as tall as it is wide.", image: "↔️", colour: "#b84a30" },
+  missedPart: { message: "Look where it's glowing.", image: "🧩", colour: PROBLEM_COLOUR },
+  missedEndpoint: { message: "The line missed a dot.", image: "📍", colour: PROBLEM_COLOUR },
+  offFigure: { message: "Some lines went away from the shape.", image: "↗️", colour: PROBLEM_COLOUR },
+  tooSmall: { message: "Try drawing it bigger.", image: "🔍", colour: PROBLEM_COLOUR },
+  stretched: { message: "Try making it as tall as it is wide.", image: "↔️", colour: PROBLEM_COLOUR },
 };
 
 /** What the helper says at the start of each stage. */
@@ -2228,15 +2599,32 @@ const STAGE_LINES: Record<Stage, string> = {
   I: "Now draw it on your own!",
 };
 
-export const stageLine = (stage: Stage): string => STAGE_LINES[stage];
-export const feedback = (kind: FeedbackKind): Feedback => KINDS[kind];
-export const problemFeedback = (kind: DrawingProblemKind): Feedback => PROBLEMS[kind];
+export function stageLine(stage: Stage): string {
+  return STAGE_LINES[stage];
+}
+
+export function feedback(kind: FeedbackKind): Feedback {
+  return KINDS[kind];
+}
+
+export function problemFeedback(kind: DrawingProblemKind): Feedback {
+  return PROBLEMS[kind];
+}
+
 /** Every approved message, so the wording can be reviewed in one place. */
-export const allFeedback = (): string[] => [
-  ...Object.values(KINDS).map((f) => f.message),
-  ...Object.values(PROBLEMS).map((f) => f.message),
-  ...Object.values(STAGE_LINES),
-];
+export function allFeedback(): string[] {
+  const all: string[] = [];
+  for (const f of Object.values(KINDS)) {
+    all.push(f.message);
+  }
+  for (const f of Object.values(PROBLEMS)) {
+    all.push(f.message);
+  }
+  for (const line of Object.values(STAGE_LINES)) {
+    all.push(line);
+  }
+  return all;
+}
 ```
 
 `audio.ts` makes the sound, with no sound files: a chime and a closing tune from the browser's Web Audio, and the helper's lines from the browser's own voice. Browsers only allow sound after a tap, so the adult's "Start lesson" tap calls `unlock`.
@@ -2254,6 +2642,11 @@ export const allFeedback = (): string[] => [
 let context: AudioContext | null = null;
 let on = true;
 
+/** Whether sound is on. */
+export function isEnabled(): boolean {
+  return on;
+}
+
 /** Turns sound on or off, from the learner's audio setting (NFR-UX-010). */
 export function setEnabled(enabled: boolean): void {
   on = enabled;
@@ -2266,10 +2659,12 @@ export function setEnabled(enabled: boolean): void {
  */
 export function unlock(): void {
   try {
-    const Ctx =
-      window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!context && Ctx) context = new Ctx();
-    void context?.resume();
+    if (context === null && typeof window.AudioContext !== "undefined") {
+      context = new window.AudioContext();
+    }
+    if (context !== null) {
+      void context.resume();
+    }
     // An empty line wakes the browser's voice, which also needs a tap first.
     if (typeof speechSynthesis !== "undefined") speechSynthesis.speak(new SpeechSynthesisUtterance(""));
   } catch {
@@ -2293,31 +2688,45 @@ function note(frequency: number, at: number, length: number): void {
   oscillator.stop(start + length);
 }
 
-function play(notes: [frequency: number, at: number, length: number][]): void {
-  if (!on) return;
+/** One note of a tune. */
+interface Note {
+  /** In hertz. */
+  frequency: number;
+  /** Seconds from now. */
+  at: number;
+  /** Seconds. */
+  length: number;
+}
+
+function play(notes: Note[]): void {
+  if (!on || context === null) return;
   try {
-    void context?.resume();
-    notes.forEach((n) => note(...n));
+    void context.resume();
+    for (const n of notes) {
+      note(n.frequency, n.at, n.length);
+    }
   } catch {
     // Sound is a help, never a need.
   }
 }
 
 /** A step is done. */
-export const chime = () =>
+export function chime(): void {
   play([
-    [784, 0, 0.35],
-    [1047, 0.12, 0.5],
+    { frequency: 784, at: 0, length: 0.35 },
+    { frequency: 1047, at: 0.12, length: 0.5 },
   ]);
+}
 
 /** The lesson is over. */
-export const tune = () =>
+export function tune(): void {
   play([
-    [523, 0, 0.3],
-    [659, 0.15, 0.3],
-    [784, 0.3, 0.3],
-    [1047, 0.45, 0.7],
+    { frequency: 523, at: 0, length: 0.3 },
+    { frequency: 659, at: 0.15, length: 0.3 },
+    { frequency: 784, at: 0.3, length: 0.3 },
+    { frequency: 1047, at: 0.45, length: 0.7 },
   ]);
+}
 
 /** Says one of the helper's lines, in place of whatever it was saying. */
 export function say(text: string): void {
@@ -2391,14 +2800,10 @@ export interface Range {
   help: string;
 }
 
-const range = (min: number, max: number, label: string, unit: string, help: string): Range => ({
-  min,
-  max,
-  default: Math.round((min + max) / 2), // BR-008: the default is the middle of the range
-  label,
-  unit,
-  help,
-});
+function range(min: number, max: number, label: string, unit: string, help: string): Range {
+  const middle = Math.round((min + max) / 2); // BR-008: the default is the middle of the range
+  return { min: min, max: max, default: middle, label: label, unit: unit, help: help };
+}
 
 /**
  * The first six ranges are the SRS's. The SRS leaves the three idle ranges
@@ -2419,10 +2824,19 @@ export const RANGES: Record<SettingName, Range> = {
 
 export const SETTING_NAMES = Object.keys(RANGES) as SettingName[];
 
+/** The recommended values: the middle of each range (BR-008). */
 export function defaults(): Settings {
-  const s = {} as Settings;
-  for (const name of SETTING_NAMES) s[name] = RANGES[name].default;
-  return s;
+  return {
+    stagePass: RANGES.stagePass.default,
+    failStreak: RANGES.failStreak.default,
+    attemptLimit: RANGES.attemptLimit.default,
+    improveWindow: RANGES.improveWindow.default,
+    attemptExtension: RANGES.attemptExtension.default,
+    attemptLimitMax: RANGES.attemptLimitMax.default,
+    attemptIdle: RANGES.attemptIdle.default,
+    lessonIdlePrompt: RANGES.lessonIdlePrompt.default,
+    lessonIdleEnd: RANGES.lessonIdleEnd.default,
+  };
 }
 
 /**
@@ -2437,17 +2851,28 @@ export function check(s: Settings): SettingName[] {
     const r = RANGES[name];
     if (!Number.isInteger(v) || v < r.min || v > r.max) bad.add(name);
   }
-  const rule = (ok: boolean, a: SettingName, b: SettingName) => {
-    if (!ok) {
-      bad.add(a);
-      bad.add(b);
-    }
-  };
-  rule(s.attemptLimit > s.failStreak, "attemptLimit", "failStreak");
-  rule(s.attemptLimitMax >= s.attemptLimit, "attemptLimitMax", "attemptLimit");
-  rule(s.attemptIdle < s.lessonIdlePrompt, "attemptIdle", "lessonIdlePrompt");
-  rule(s.lessonIdlePrompt < s.lessonIdleEnd, "lessonIdlePrompt", "lessonIdleEnd");
-  return [...bad];
+  // Each rule between two values: if it is broken, both values are marked.
+  markIfBroken(bad, s.attemptLimit > s.failStreak, "attemptLimit", "failStreak");
+  markIfBroken(bad, s.attemptLimitMax >= s.attemptLimit, "attemptLimitMax", "attemptLimit");
+  markIfBroken(bad, s.attemptIdle < s.lessonIdlePrompt, "attemptIdle", "lessonIdlePrompt");
+  markIfBroken(bad, s.lessonIdlePrompt < s.lessonIdleEnd, "lessonIdlePrompt", "lessonIdleEnd");
+  return Array.from(bad);
+}
+
+function markIfBroken(bad: Set<SettingName>, ruleHolds: boolean, a: SettingName, b: SettingName): void {
+  if (!ruleHolds) {
+    bad.add(a);
+    bad.add(b);
+  }
+}
+
+/** A separate copy of the values, so changing one does not change the other. */
+export function copySettings(s: Settings): Settings {
+  const copy = defaults();
+  for (const name of SETTING_NAMES) {
+    copy[name] = s[name];
+  }
+  return copy;
 }
 
 /**
@@ -2469,9 +2894,14 @@ export function load(learnerId: string): Settings {
   for (const name of SETTING_NAMES) {
     const value = saved[name];
     const r = RANGES[name];
-    if (typeof value === "number" && Number.isInteger(value) && value >= r.min && value <= r.max) s[name] = value;
+    if (typeof value === "number" && Number.isInteger(value) && value >= r.min && value <= r.max) {
+      s[name] = value;
+    }
   }
-  return check(s).length === 0 ? s : defaults();
+  if (check(s).length > 0) {
+    return defaults();
+  }
+  return s;
 }
 
 /**
@@ -2484,17 +2914,20 @@ export function save(learnerId: string, s: Settings): void {
   if (check(s).length > 0) throw new Error("invalidSettings");
   const chosen: Partial<Settings> = {};
   for (const name of SETTING_NAMES) {
-    if (s[name] !== RANGES[name].default) chosen[name] = s[name];
+    if (s[name] !== RANGES[name].default) {
+      chosen[name] = s[name];
+    }
   }
   storage.put("settings", learnerId, chosen, learnerId);
 }
 
-/** Whether the helper talks and plays sounds for this learner (the audio setting, NFR-UX-010). On unless turned off. */
 /** The per-child options that are not lesson settings. */
 interface Options {
+  /** Whether the helper talks and plays sounds for this learner (NFR-UX-010). */
   audio: boolean;
 }
 
+/** Whether the helper talks and plays sounds for this learner. On unless turned off. */
 export function audio(learnerId: string): boolean {
   const options = storage.get<Options>("options", learnerId);
   if (options === null) {
@@ -2524,6 +2957,15 @@ export function setAudio(learnerId: string, on: boolean): void {
 import { boundingBox, length } from "./geometry";
 import type { Figure, Point, Stroke, TimedPoint } from "./types";
 
+// How the example zigzag is shaped. These only change how the example
+// pictures look, not the scoring, so they stay in this file.
+/** How long the zigzag is compared with the most the pass mark lets through: a little less, so it passes. */
+const SAFETY_MARGIN = 0.94;
+/** Half the width of the zigzag, as a share of the figure's shorter side. */
+const ZIGZAG_HALF_WIDTH = 0.28;
+/** The most rows the zigzag has. */
+const ZIGZAG_MAX_ROWS = 7;
+
 /** Turns a list of points into a stroke, giving each point a made-up time (its position in the list). */
 function toStroke(points: Point[]): Stroke {
   const timed: TimedPoint[] = points.map((p, i) => ({ x: p.x, y: p.y, t: i }));
@@ -2538,31 +2980,41 @@ function toStroke(points: Point[]): Stroke {
 export function passingExample(figure: Figure, mark: number): Stroke[] {
   const figureLength = figure.parts.reduce((sum, p) => sum + length(p), 0);
   // onFigure = figureLength / (figureLength + extra) >= mark / 100, with a small margin.
-  const extra = figureLength * (100 / mark - 1) * 0.94;
+  const extra = figureLength * (100 / mark - 1) * SAFETY_MARGIN;
 
   const box = boundingBox(figure.parts);
   const cx = (box.minX + box.maxX) / 2;
   const cy = (box.minY + box.maxY) / 2;
-  const half = Math.min(box.maxX - box.minX, box.maxY - box.minY) * 0.28;
+  const half = Math.min(box.maxX - box.minX, box.maxY - box.minY) * ZIGZAG_HALF_WIDTH;
   const rowGap = half / 3;
 
-  const zigzag = [{ x: cx - half, y: cy - half }];
+  const zigzag: Point[] = [{ x: cx - half, y: cy - half }];
   let left = extra;
   let row = 0;
-  while (left > 0 && row < 7) {
+  while (left > 0 && row < ZIGZAG_MAX_ROWS) {
     const y = cy - half + row * rowGap;
     const fromLeft = row % 2 === 0;
     const run = Math.min(left, 2 * half);
-    zigzag.push({ x: fromLeft ? cx - half + run : cx + half - run, y });
+    let endX = cx + half - run; // going right to left
+    if (fromLeft) {
+      endX = cx - half + run;
+    }
+    zigzag.push({ x: endX, y: y });
     left -= run;
     if (left <= 0) break;
     const drop = Math.min(left, rowGap);
-    zigzag.push({ x: fromLeft ? cx + half : cx - half, y: y + drop });
+    let sideX = cx - half;
+    if (fromLeft) {
+      sideX = cx + half;
+    }
+    zigzag.push({ x: sideX, y: y + drop });
     left -= drop;
     row += 1;
   }
 
-  return [...figure.parts.map(toStroke), toStroke(zigzag)];
+  const strokes: Stroke[] = figure.parts.map(toStroke);
+  strokes.push(toStroke(zigzag));
+  return strokes;
 }
 ```
 
@@ -2581,8 +3033,8 @@ export function passingExample(figure: Figure, mark: number): Stroke[] {
 
 ```ts
 // M23 Storage. The only file that touches localStorage. Every other module
-// saves and reads through these four functions, so moving to a hosted
-// database (Supabase, in the Development Plan) changes only this file.
+// saves and reads through these functions, so moving to a hosted database
+// (Supabase, in the Development Plan) changes only this file.
 
 export type Kind = "learner" | "settings" | "options" | "lessonRecord" | "attempt" | "active";
 
@@ -2592,26 +3044,80 @@ interface Item<T> {
   value: T;
 }
 
+/**
+ * Where the text is kept, by key. Like a Java interface with two
+ * implementations: the browser's localStorage, and memory. A hosted database
+ * would be a third object of the same interface.
+ */
+interface KeyValueStore {
+  /** The text saved under a key, or null if there is none. */
+  get(key: string): string | null;
+  set(key: string, value: string): void;
+  remove(key: string): void;
+  /** Every key saved. */
+  keys(): string[];
+}
+
+/** The browser's own storage, which stays after the page is closed. */
+const browserStore: KeyValueStore = {
+  get(key: string): string | null {
+    return localStorage.getItem(key);
+  },
+  set(key: string, value: string): void {
+    localStorage.setItem(key, value);
+  },
+  remove(key: string): void {
+    localStorage.removeItem(key);
+  },
+  keys(): string[] {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key !== null) keys.push(key);
+    }
+    return keys;
+  },
+};
+
+const memory = new Map<string, string>();
+
+/** Storage in memory, for the server and the unit tests, where there is no localStorage. */
+const memoryStore: KeyValueStore = {
+  get(key: string): string | null {
+    const value = memory.get(key);
+    if (value === undefined) return null;
+    return value;
+  },
+  set(key: string, value: string): void {
+    memory.set(key, value);
+  },
+  remove(key: string): void {
+    memory.delete(key);
+  },
+  keys(): string[] {
+    return Array.from(memory.keys());
+  },
+};
+
+/** The store in use: the browser's when there is one, memory otherwise. Chosen on each call, since the server has none. */
+function store(): KeyValueStore {
+  if (typeof localStorage === "undefined") return memoryStore;
+  return browserStore;
+}
+
 // v2: "difficulty" was renamed "drawing problem" (and difficultyStreak became failStreak),
 // so data saved by v1 is no longer read. The POC keeps nothing that matters.
 const PREFIX = "squigglr:v2";
-const key = (kind: Kind, id: string) => `${PREFIX}:${kind}:${id}`;
 
-// On the server (and in unit tests) there is no localStorage; use memory.
-const memory = new Map<string, string>();
-const store = {
-  get: (k: string) => (typeof localStorage === "undefined" ? (memory.get(k) ?? null) : localStorage.getItem(k)),
-  set: (k: string, v: string) => (typeof localStorage === "undefined" ? void memory.set(k, v) : localStorage.setItem(k, v)),
-  remove: (k: string) => (typeof localStorage === "undefined" ? void memory.delete(k) : localStorage.removeItem(k)),
-  keys: () =>
-    typeof localStorage === "undefined"
-      ? [...memory.keys()]
-      : Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i)!),
-};
+function key(kind: Kind, id: string): string {
+  return `${PREFIX}:${kind}:${id}`;
+}
 
 export function get<T>(kind: Kind, id: string): T | null {
-  const raw = store.get(key(kind, id));
-  return raw === null ? null : (JSON.parse(raw) as Item<T>).value;
+  const raw = store().get(key(kind, id));
+  if (raw === null) return null;
+  const item = JSON.parse(raw) as Item<T>;
+  return item.value;
 }
 
 /**
@@ -2620,36 +3126,41 @@ export function get<T>(kind: Kind, id: string): T | null {
  * different one under the same id is refused.
  */
 export function put<T>(kind: Kind, id: string, value: T, owner: string | null = null): void {
-  const next = JSON.stringify({ id, owner, value } satisfies Item<T>);
+  const item: Item<T> = { id: id, owner: owner, value: value };
+  const next = JSON.stringify(item);
   if (kind === "attempt") {
-    const existing = store.get(key(kind, id));
+    const existing = store().get(key(kind, id));
     if (existing !== null) {
       if (existing === next) return;
       throw new Error("unchangeable");
     }
   }
-  store.set(key(kind, id), next);
+  store().set(key(kind, id), next);
 }
 
-/** Every item of a kind, or only those of one learner. */
-export function list<T>(kind: Kind, owner?: string): T[] {
+/** Every item of a kind, or only those of one learner when an owner is given. */
+export function list<T>(kind: Kind, owner: string | null = null): T[] {
   const start = `${PREFIX}:${kind}:`;
-  return store
-    .keys()
-    .filter((k) => k.startsWith(start))
-    .map((k) => JSON.parse(store.get(k)!) as Item<T>)
-    .filter((item) => owner === undefined || item.owner === owner)
-    .map((item) => item.value);
+  const found: T[] = [];
+  for (const k of store().keys()) {
+    if (!k.startsWith(start)) continue;
+    const raw = store().get(k);
+    if (raw === null) continue;
+    const item = JSON.parse(raw) as Item<T>;
+    if (owner === null || item.owner === owner) found.push(item.value);
+  }
+  return found;
 }
 
 export function remove(kind: Kind, id: string): void {
-  store.remove(key(kind, id));
+  store().remove(key(kind, id));
 }
 
 export function newId(): string {
-  return typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 ```
 
@@ -2669,8 +3180,9 @@ import type { Learner } from "./types";
 
 /**
  * The pictures a child can have. All animals, so none is a person, a flag or
- * a gesture. The first eight have their own paw print on the progress trail
- * (components/icons.tsx); the others use a plain round print.
+ * a gesture. Each has a print on the progress trail that matches the animal
+ * (components/icons.tsx). There are 36, so the picker shows them as 9 columns
+ * by 4 rows; keep the count a multiple of 9 so every row is full.
  */
 export const AVATARS = [
   "🦊", "🐼", "🐸", "🦁", "🐙", "🦄", "🐢", "🐝",
@@ -2682,7 +3194,7 @@ export const AVATARS = [
 
 /** Creates a profile and saves the default settings for it. */
 export function create(avatar: string): Learner {
-  const learner: Learner = { id: storage.newId(), avatar, createdAt: Date.now() };
+  const learner: Learner = { id: storage.newId(), avatar: avatar, createdAt: Date.now() };
   storage.put("learner", learner.id, learner);
   settings.save(learner.id, settings.defaults());
   return learner;
@@ -2704,7 +3216,8 @@ export function clearActive(): void {
 /** The active learner, or null when no child has been chosen. */
 export function active(): Learner | null {
   const id = storage.get<string>("active", "current");
-  return id === null ? null : storage.get<Learner>("learner", id);
+  if (id === null) return null;
+  return storage.get<Learner>("learner", id);
 }
 ```
 
@@ -2719,12 +3232,12 @@ export function active(): Learner | null {
 // Only Lesson Control writes here; the Practice story reads.
 
 import * as storage from "./storage";
-import type { AttemptRecord, DrawingStage, Ending, LessonRecord, Stage, SuggestionResponse } from "./types";
+import type { AttemptRecord, DrawingStage, Ending, LessonRecord, NewAttempt, Stage, SuggestionResponse } from "./types";
 
 /** The interface Lesson Control needs. Tests pass an in-memory version. */
 export interface RecordStore {
   startLesson(learner: string, lesson: string, start: Stage): string;
-  saveAttempt(recordId: string, attempt: Omit<AttemptRecord, "id" | "lessonRecordId">): void;
+  saveAttempt(recordId: string, attempt: NewAttempt): void;
   recordPass(recordId: string, stage: DrawingStage): void;
   recordExtension(recordId: string): void;
   offerSuggestion(recordId: string, from: DrawingStage, at: number): number;
@@ -2740,22 +3253,27 @@ function open(recordId: string): LessonRecord {
   return record;
 }
 
-const write = (record: LessonRecord) => storage.put("lessonRecord", record.id, record, record.learner);
+function write(record: LessonRecord): void {
+  storage.put("lessonRecord", record.id, record, record.learner);
+}
 
 export const records: RecordStore = {
   // A new record every time, even for a lesson started before, so earlier
   // attempts are kept.
-  startLesson(learner, lesson, start) {
+  startLesson(learner: string, lesson: string, start: Stage): string {
     // One lesson runs at a time. A lesson still marked in progress was cut
     // off (the page was closed or reloaded), so it is closed as unfinished.
     for (const stale of storage.list<LessonRecord>("lessonRecord", learner)) {
-      if (stale.ending === "inProgress") write({ ...stale, ending: "unfinished" });
+      if (stale.ending === "inProgress") {
+        stale.ending = "unfinished";
+        write(stale);
+      }
     }
     const record: LessonRecord = {
       id: storage.newId(),
-      learner,
-      lesson,
-      start,
+      learner: learner,
+      lesson: lesson,
+      start: start,
       furthest: start,
       passes: { T: 0, E: 0, I: 0 },
       extensions: 0,
@@ -2767,42 +3285,58 @@ export const records: RecordStore = {
     return record.id;
   },
 
-  saveAttempt(recordId, attempt) {
+  saveAttempt(recordId: string, attempt: NewAttempt): void {
     const record = open(recordId);
     const id = storage.newId();
-    storage.put("attempt", id, { ...attempt, id, lessonRecordId: recordId }, record.learner);
+    const saved: AttemptRecord = {
+      id: id,
+      lessonRecordId: recordId,
+      lesson: attempt.lesson,
+      stage: attempt.stage,
+      outcome: attempt.outcome,
+      result: attempt.result,
+      problems: attempt.problems,
+      settings: attempt.settings,
+      strokes: attempt.strokes,
+      endedAt: attempt.endedAt,
+    };
+    storage.put("attempt", id, saved, record.learner);
   },
 
-  recordPass(recordId, stage) {
+  recordPass(recordId: string, stage: DrawingStage): void {
     const record = open(recordId);
     record.passes[stage] += 1;
     write(record);
   },
 
-  recordExtension(recordId) {
+  recordExtension(recordId: string): void {
     const record = open(recordId);
     record.extensions += 1;
     write(record);
   },
 
-  offerSuggestion(recordId, from, at) {
+  offerSuggestion(recordId: string, from: DrawingStage, at: number): number {
     const record = open(recordId);
-    record.suggestions.push({ from, offeredAt: at, response: "pending", stage: null });
+    record.suggestions.push({ from: from, offeredAt: at, response: "pending", stage: null });
     write(record);
     return record.suggestions.length - 1;
   },
 
-  answerSuggestion(recordId, index, response, stage) {
+  answerSuggestion(recordId: string, index: number, response: SuggestionResponse, stage: DrawingStage | null): void {
     const record = open(recordId);
     const suggestion = record.suggestions[index];
-    if (!suggestion) throw new Error("unknownSuggestion");
+    if (suggestion === undefined) throw new Error("unknownSuggestion");
     if (suggestion.response !== "pending") throw new Error("alreadyAnswered");
     suggestion.response = response;
-    suggestion.stage = response === "accepted" ? stage : null;
+    if (response === "accepted") {
+      suggestion.stage = stage;
+    } else {
+      suggestion.stage = null;
+    }
     write(record);
   },
 
-  endLesson(recordId, ending, furthest) {
+  endLesson(recordId: string, ending: Ending, furthest: Stage): void {
     const record = open(recordId);
     record.ending = ending;
     record.furthest = furthest;
@@ -3055,15 +3589,22 @@ export function Screen({
           <h1 className="text-3xl font-bold sm:text-4xl">{title}</h1>
           {subtitle && <p className="mt-2 text-lg text-muted">{subtitle}</p>}
         </div>
-        <div className="flex justify-end">{right ?? (avatar && <Avatar avatar={avatar} />)}</div>
+        <div className="flex justify-end">{corner(right, avatar)}</div>
       </div>
       {children}
     </Frame>
   );
 }
+
+/** What the top right corner shows: the given content, or else the child's picture, or nothing. */
+function corner(right: React.ReactNode, avatar: string | undefined): React.ReactNode {
+  if (right !== undefined) return right;
+  if (avatar !== undefined && avatar !== "") return <Avatar avatar={avatar} />;
+  return null;
+}
 ```
 
-`Avatar.tsx`, `icons.tsx`, `LessonIcon.tsx` and `Squiggle.tsx`: the pictures. `icons.tsx` has the trail of paw prints that shows progress (the first eight animals have their own print; the others use a plain round print), the helper, the sticker, and the small picture of what each stage shows. `LessonIcon` and the stage pictures are drawn from the lesson's own figure, so a new lesson gets its pictures with no extra work.
+`Avatar.tsx`, `icons.tsx`, `LessonIcon.tsx` and `Squiggle.tsx`: the pictures. `icons.tsx` has the trail of paw prints that shows progress (each animal leaves its own kind of track: the cats share one paw, the birds one three-toed foot, and the sea animals leave bubbles), the helper, the sticker, and the small picture of what each stage shows. `LessonIcon` and the stage pictures are drawn from the lesson's own figure, so a new lesson gets its pictures with no extra work.
 
 <a id="f-avatar"></a>
 
@@ -3115,7 +3656,7 @@ import type { DrawingStage, Figure, Point } from "@/lib/types";
 const INK = "#23304a";
 const BRAND = "#5e51b8";
 
-interface IconProps {
+export interface IconProps {
   className?: string;
 }
 
@@ -3176,91 +3717,230 @@ export const Helper = ({ className }: IconProps) => (
   </svg>
 );
 
-// One print for each animal a child can have as their picture. Each is drawn
-// in a 20 x 26 box, toes at the top.
+// The prints on the progress trail. Each is drawn in a 20 x 26 box, toes at
+// the top. Animals that leave the same kind of track share a print: all the
+// cats leave the same paw, all the birds the same three toes. Sea animals,
+// which leave no footprints, leave a trail of bubbles.
+
+/** Dog family (fox, dog): a narrow paw with four toes and small claw marks. */
+const DOG_PAW = (
+  <>
+    <path d="M10 13c3.4 0 6 2.6 6 5.6 0 2.6-2.4 4.4-6 4.4s-6-1.8-6-4.400c0-3 2.6-5.6 6-5.600z" />
+    <ellipse cx="3.6" cy="11" rx="2" ry="2.8" transform="rotate(-18 3.6 11)" />
+    <ellipse cx="7.6" cy="7.4" rx="2" ry="3" />
+    <ellipse cx="12.4" cy="7.4" rx="2" ry="3" />
+    <ellipse cx="16.4" cy="11" rx="2" ry="2.8" transform="rotate(18 16.4 11)" />
+    <path d="M7.6 2.800v-2M12.4 2.800v-2M2.6 6.800l-.8-1.800M17.4 6.800l.8-1.8" fill="none" strokeLinecap="round" />
+  </>
+);
+
+/** Cat family (lion, cat, tiger): a big round paw, four toes, no claws showing. */
+const CAT_PAW = (
+  <>
+    <path d="M10 12.500c4 0 7.5 2.7 7.5 6.2 0 2.9-3 4.8-7.5 4.800s-7.5-1.9-7.5-4.800c0-3.5 3.5-6.2 7.5-6.200z" />
+    <circle cx="3.2" cy="10" r="2.5" />
+    <circle cx="7.6" cy="6" r="2.7" />
+    <circle cx="12.4" cy="6" r="2.7" />
+    <circle cx="16.8" cy="10" r="2.5" />
+  </>
+);
+
+/** Bear family (panda, bear, koala): a wide paw with five round toes. */
+const BEAR_PAW = (
+  <>
+    <ellipse cx="10" cy="17.5" rx="7.5" ry="6" />
+    <circle cx="2.8" cy="10" r="2" />
+    <circle cx="6.2" cy="6.6" r="2.2" />
+    <circle cx="10" cy="5.4" r="2.3" />
+    <circle cx="13.8" cy="6.6" r="2.2" />
+    <circle cx="17.2" cy="10" r="2" />
+  </>
+);
+
+/** Small animals (mouse, hamster, squirrel, hedgehog): a small pad with four thin spread toes. */
+const SMALL_PAW = (
+  <>
+    <ellipse cx="10" cy="19" rx="3.6" ry="3.2" />
+    <path d="M10 16L3.5 10M10 16L7.5 5.5M10 16l2.5-10.5M10 16l6.5-6" fill="none" strokeWidth={1.8} strokeLinecap="round" />
+    <circle cx="3.5" cy="10" r="1.7" />
+    <circle cx="7.5" cy="5.5" r="1.7" />
+    <circle cx="12.5" cy="5.5" r="1.7" />
+    <circle cx="16.5" cy="10" r="1.7" />
+  </>
+);
+
+/** Rabbit: a long back foot with small toes at the front. */
+const RABBIT_FOOT = (
+  <>
+    <ellipse cx="10" cy="16" rx="4.2" ry="8.5" />
+    <circle cx="5.6" cy="5.2" r="1.8" />
+    <circle cx="8.6" cy="3.2" r="1.8" />
+    <circle cx="11.4" cy="3.2" r="1.8" />
+    <circle cx="14.4" cy="5.2" r="1.8" />
+  </>
+);
+
+/** Birds (chicken, bird, owl): three thin toes forward and one back. */
+const BIRD_FOOT = (
+  <>
+    <path d="M10 17L3 5M10 17V2.500M10 17l7-12M10 17v7.5" fill="none" strokeWidth={2.4} strokeLinecap="round" />
+    <circle cx="10" cy="17" r="2.4" />
+  </>
+);
+
+/** Penguin: a webbed foot, wide at the front. */
+const WEBBED_FOOT = (
+  <path d="M10 24L2.5 8.500Q6.2 5.200 10 7.200Q13.8 5.200 17.5 8.500z" strokeLinejoin="round" />
+);
+
+/** Frog: a small heel with three long toes that end in round pads. */
+const FROG_FOOT = (
+  <>
+    <path d="M10 23L3.5 8M10 23V5M10 23l6.5-15" fill="none" strokeWidth={2.6} strokeLinecap="round" />
+    <circle cx="3.5" cy="7" r="2.6" />
+    <circle cx="10" cy="4" r="2.6" />
+    <circle cx="16.5" cy="7" r="2.6" />
+    <circle cx="10" cy="22" r="3.2" />
+  </>
+);
+
+/** Split hooves (cow, pig, giraffe): two halves side by side. */
+const SPLIT_HOOF = (
+  <>
+    <path d="M8.500 24C4 24 2.500 17 3.800 11 4.800 6.500 7.300 3.500 8.500 4z" />
+    <path d="M11.500 24c4.500 0 6-7 4.700-13C15.200 6.500 12.700 3.500 11.500 4z" />
+  </>
+);
+
+/** Horses (unicorn, zebra): a hoof print, shaped like a horseshoe. */
+const HORSE_HOOF = <path d="M3.5 23C1 16 3 4.5 10 4.500S19 16 16.5 23h-3.600c1.8-5.5 1-12.5-2.9-12.500S5.3 17.5 7.1 23z" />;
+
+/** Monkey: a hand, with a palm, four long fingers and a thumb. */
+const MONKEY_HAND = (
+  <>
+    <rect x="5" y="12" width="10.5" height="11.5" rx="4" />
+    <path d="M6.500 12.500V4M9.300 12V2.500M12 12V2.500M14.500 12.500V4.500M5.500 17.500L1.500 12.5" fill="none" strokeWidth={2.4} strokeLinecap="round" />
+  </>
+);
+
+/** Sloth: a round pad with three long curved claws. */
+const SLOTH_FOOT = (
+  <>
+    <ellipse cx="10" cy="19" rx="5.5" ry="5" />
+    <path d="M6 15Q3.500 9 5.500 2.500M10 14Q9.500 8 10.500 1.500M14 15q2.500-6 .5-12.5" fill="none" strokeWidth={2.2} strokeLinecap="round" />
+  </>
+);
+
+/** Elephant: a big round pad with small toenails at the front. */
+const ELEPHANT_FOOT = (
+  <>
+    <circle cx="10" cy="16" r="8" />
+    <circle cx="4.200" cy="6.200" r="1.700" />
+    <circle cx="8" cy="4.200" r="1.700" />
+    <circle cx="12" cy="4.200" r="1.700" />
+    <circle cx="15.800" cy="6.200" r="1.700" />
+  </>
+);
+
+/** Turtle: a broad foot with short claws along the front. */
+const TURTLE_FOOT = (
+  <>
+    <path d="M10 8.500c4.4 0 7.5 3.3 7.5 7.500s-3.1 7.5-7.5 7.5-7.5-3.3-7.5-7.5 3.1-7.5 7.5-7.500z" />
+    <path
+      d="M3.6 8.600L2.4 5.200M7.4 6.200L6.8 2.600M12.6 6.200l.6-3.600M16.4 8.600l1.2-3.4"
+      fill="none"
+      strokeWidth={2.2}
+      strokeLinecap="round"
+    />
+  </>
+);
+
+/** Insects (bee, ladybird, butterfly): six tiny feet, three on each side. */
+const INSECT_FEET = (
+  <>
+    <circle cx="5.5" cy="5" r="2.2" />
+    <circle cx="14.5" cy="5" r="2.2" />
+    <circle cx="4" cy="13" r="2.2" />
+    <circle cx="16" cy="13" r="2.2" />
+    <circle cx="5.5" cy="21" r="2.2" />
+    <circle cx="14.5" cy="21" r="2.2" />
+  </>
+);
+
+/** Snail: the wavy trail it leaves behind. */
+const SNAIL_TRAIL = (
+  <path d="M10 25C3.500 20.500 16.500 15 10 10.500 4.500 6.500 13 3 10 1" fill="none" strokeWidth={3.6} strokeLinecap="round" />
+);
+
+/** Crab: pointed leg marks on both sides, from walking sideways. */
+const CRAB_TRACK = (
+  <path
+    d="M3 7l4-2M2.500 12.500l4.500-1.500M2.500 18l4.500-.5M3 23.500l4-1M17 7l-4-2M17.500 12.500l-4.500-1.500M17.500 18l-4.500-.5M17 23.500l-4-1"
+    fill="none"
+    strokeWidth={2.2}
+    strokeLinecap="round"
+  />
+);
+
+/** Octopus: the round marks of three suckers. */
+const SUCKERS = (
+  <>
+    <circle cx="10" cy="6.5" r="4.5" />
+    <circle cx="5" cy="17" r="4" />
+    <circle cx="15" cy="18.5" r="3.4" />
+  </>
+);
+
+/** Animals that swim and have no feet (dolphin, whale, shark): a trail of bubbles. */
+const BUBBLES = (
+  <>
+    <circle cx="10" cy="19.500" r="4.500" fill="none" strokeWidth={2} />
+    <circle cx="5.500" cy="9.500" r="3" fill="none" strokeWidth={2} />
+    <circle cx="13" cy="4" r="2.200" fill="none" strokeWidth={2} />
+  </>
+);
+
+/** The print for each picture a child can have (lib/profiles.ts, AVATARS). */
 const PRINTS: Record<string, React.ReactNode> = {
-  // Fox: a narrow dog-like paw with four toes and small claw marks.
-  "🦊": (
-    <>
-      <path d="M10 13c3.4 0 6 2.6 6 5.6 0 2.6-2.4 4.4-6 4.4s-6-1.8-6-4.400c0-3 2.6-5.6 6-5.600z" />
-      <ellipse cx="3.6" cy="11" rx="2" ry="2.8" transform="rotate(-18 3.6 11)" />
-      <ellipse cx="7.6" cy="7.4" rx="2" ry="3" />
-      <ellipse cx="12.4" cy="7.4" rx="2" ry="3" />
-      <ellipse cx="16.4" cy="11" rx="2" ry="2.8" transform="rotate(18 16.4 11)" />
-      <path d="M7.6 2.800v-2M12.4 2.800v-2M2.6 6.800l-.8-1.800M17.4 6.800l.8-1.8" fill="none" strokeLinecap="round" />
-    </>
-  ),
-  // Panda: a wide bear paw with five round toes.
-  "🐼": (
-    <>
-      <ellipse cx="10" cy="17.5" rx="7.5" ry="6" />
-      <circle cx="2.8" cy="10" r="2" />
-      <circle cx="6.2" cy="6.6" r="2.2" />
-      <circle cx="10" cy="5.4" r="2.3" />
-      <circle cx="13.8" cy="6.6" r="2.2" />
-      <circle cx="17.2" cy="10" r="2" />
-    </>
-  ),
-  // Frog: a small heel with three long toes that end in round pads.
-  "🐸": (
-    <>
-      <path d="M10 23L3.5 8M10 23V5M10 23l6.5-15" fill="none" strokeWidth={2.6} strokeLinecap="round" />
-      <circle cx="3.5" cy="7" r="2.6" />
-      <circle cx="10" cy="4" r="2.6" />
-      <circle cx="16.5" cy="7" r="2.6" />
-      <circle cx="10" cy="22" r="3.2" />
-    </>
-  ),
-  // Lion: a big round cat paw, four toes, no claws showing.
-  "🦁": (
-    <>
-      <path d="M10 12.500c4 0 7.5 2.7 7.5 6.2 0 2.9-3 4.8-7.5 4.800s-7.5-1.9-7.5-4.800c0-3.5 3.5-6.2 7.5-6.200z" />
-      <circle cx="3.2" cy="10" r="2.5" />
-      <circle cx="7.6" cy="6" r="2.7" />
-      <circle cx="12.4" cy="6" r="2.7" />
-      <circle cx="16.8" cy="10" r="2.5" />
-    </>
-  ),
-  // Octopus: the round marks of three suckers.
-  "🐙": (
-    <>
-      <circle cx="10" cy="6.5" r="4.5" />
-      <circle cx="5" cy="17" r="4" />
-      <circle cx="15" cy="18.5" r="3.4" />
-    </>
-  ),
-  // Unicorn: a hoof print, shaped like a horseshoe.
-  "🦄": <path d="M3.5 23C1 16 3 4.5 10 4.500S19 16 16.5 23h-3.600c1.8-5.5 1-12.5-2.9-12.500S5.3 17.5 7.1 23z" />,
-  // Turtle: a broad foot with short claws along the front.
-  "🐢": (
-    <>
-      <path d="M10 8.500c4.4 0 7.5 3.3 7.5 7.500s-3.1 7.5-7.5 7.5-7.5-3.3-7.5-7.5 3.1-7.5 7.5-7.500z" />
-      <path
-        d="M3.6 8.600L2.4 5.200M7.4 6.200L6.8 2.600M12.6 6.200l.6-3.600M16.4 8.600l1.2-3.4"
-        fill="none"
-        strokeWidth={2.2}
-        strokeLinecap="round"
-      />
-    </>
-  ),
-  // Bee: six tiny feet, three on each side.
-  "🐝": (
-    <>
-      <circle cx="5.5" cy="5" r="2.2" />
-      <circle cx="14.5" cy="5" r="2.2" />
-      <circle cx="4" cy="13" r="2.2" />
-      <circle cx="16" cy="13" r="2.2" />
-      <circle cx="5.5" cy="21" r="2.2" />
-      <circle cx="14.5" cy="21" r="2.2" />
-    </>
-  ),
+  "🦊": DOG_PAW,
+  "🐶": DOG_PAW,
+  "🦁": CAT_PAW,
+  "🐱": CAT_PAW,
+  "🐯": CAT_PAW,
+  "🐼": BEAR_PAW,
+  "🐻": BEAR_PAW,
+  "🐨": BEAR_PAW,
+  "🐭": SMALL_PAW,
+  "🐹": SMALL_PAW,
+  "🐿️": SMALL_PAW,
+  "🦔": SMALL_PAW,
+  "🐰": RABBIT_FOOT,
+  "🐔": BIRD_FOOT,
+  "🐦": BIRD_FOOT,
+  "🦉": BIRD_FOOT,
+  "🐧": WEBBED_FOOT,
+  "🐸": FROG_FOOT,
+  "🐮": SPLIT_HOOF,
+  "🐷": SPLIT_HOOF,
+  "🦒": SPLIT_HOOF,
+  "🦄": HORSE_HOOF,
+  "🦓": HORSE_HOOF,
+  "🐵": MONKEY_HAND,
+  "🦥": SLOTH_FOOT,
+  "🐘": ELEPHANT_FOOT,
+  "🐢": TURTLE_FOOT,
+  "🐝": INSECT_FEET,
+  "🐞": INSECT_FEET,
+  "🦋": INSECT_FEET,
+  "🐌": SNAIL_TRAIL,
+  "🦀": CRAB_TRACK,
+  "🐙": SUCKERS,
+  "🐬": BUBBLES,
+  "🐳": BUBBLES,
+  "🦈": BUBBLES,
 };
 
-/**
- * One step of the trail: a left and a right print, toes pointing the way the
- * trail goes, the second a pace ahead of the first.
- */
-/** The print for the animals that have no print of their own: a round pad and four toes. */
+/** The print for a picture that has none in PRINTS: a round pad and four toes. */
 const PLAIN_PRINT = (
   <>
     <ellipse cx="10" cy="18" rx="6" ry="5.5" />
@@ -3278,12 +3958,19 @@ interface StepProps {
   done: boolean;
 }
 
-function Step({ avatar, done }: StepProps) {
-  let print = PRINTS[avatar];
+/**
+ * One step of the trail: a left and a right print, toes pointing the way the
+ * trail goes, the second a pace ahead of the first.
+ */
+function Step(props: StepProps) {
+  let print = PRINTS[props.avatar];
   if (print === undefined) {
     print = PLAIN_PRINT;
   }
-  const colour = done ? BRAND : "#c9cddb";
+  let colour = "#c9cddb"; // grey: not reached yet
+  if (props.done) {
+    colour = BRAND;
+  }
   // A print is drawn toes-up in a 20 x 26 box. Turned a quarter turn, its toes point right.
   const walking = (x: number, y: number) => `translate(${x + 26} ${y}) rotate(90)`;
   return (
@@ -3303,12 +3990,12 @@ function Step({ avatar, done }: StepProps) {
 
 /**
  * Progress through the lesson as a trail of prints walking across the
- * screen: watch, then the three drawing steps. The prints are those of the
- * animal in the child's picture. The step just reached grows for a moment,
- * so the child sees the trail move on.
+ * screen: one pair for each of the three drawing steps. The prints are those
+ * of the animal in the child's picture. The step just reached grows for a
+ * moment, so the child sees the trail move on.
  */
 interface FootprintsProps {
-  /** The index of the step the child has reached: 0 watch, 1 trace, 2 dots, 3 on their own. */
+  /** The index of the step the child has reached: -1 while watching, 0 outline, 1 dots, 2 on their own. */
   reached: number;
   labels: string[];
   avatar: string;
@@ -3322,7 +4009,7 @@ export function Footprints({ reached, labels, avatar }: FootprintsProps) {
           key={i === reached ? `${label}-now-${reached}` : label}
           aria-label={label}
           aria-current={i === reached ? "step" : undefined}
-          className={i === reached && reached > 0 ? "pop" : undefined}
+          className={i === reached ? "pop" : undefined}
         >
           <Step avatar={avatar} done={i <= reached} />
         </li>
@@ -3522,7 +4209,7 @@ export function useAdultCheck() {
 
   const close = (passed: boolean) => {
     setQuestion(null);
-    resolver.current?.(passed);
+    if (resolver.current !== null) resolver.current(passed);
     resolver.current = null;
   };
 
@@ -3605,7 +4292,10 @@ export default function WhoIsPractising() {
 
   const choose = async (learner: Learner) => {
     // Switching away from the child in use needs the adult check (SAF-RAY-001).
-    if (active && learner.id !== active.id && !(await ask())) return;
+    if (active !== null && learner.id !== active.id) {
+      const passed = await ask();
+      if (!passed) return;
+    }
     profiles.setActive(learner.id);
     activeChanged();
     router.push("/lessons");
@@ -3614,7 +4304,7 @@ export default function WhoIsPractising() {
   const add = (avatar: string) => {
     const learner = profiles.create(avatar);
     // The first child becomes the one in use; later ones are chosen by the adult.
-    if (!active) profiles.setActive(learner.id);
+    if (active === null) profiles.setActive(learner.id);
     setLearners(profiles.learners());
     setAdding(false);
     activeChanged();
@@ -3627,20 +4317,23 @@ export default function WhoIsPractising() {
   return (
     <Screen title="Who's practising?" subtitle="Grown-ups: tap the child who is going to practise.">
       <div className="mt-10 flex flex-wrap justify-center gap-x-10 gap-y-8">
-        {learners.map((learner, i) => (
+        {learners.map((learner, i) => {
+          const practising = active !== null && learner.id === active.id;
+          return (
           <button
             key={learner.id}
             onClick={() => choose(learner)}
             aria-label={`Child ${i + 1}`}
-            aria-pressed={learner.id === active?.id}
+            aria-pressed={practising}
             className="flex flex-col items-center gap-2 rounded-3xl p-2 hover:bg-lavender"
           >
-            <Avatar avatar={learner.avatar} size="lg" selected={learner.id === active?.id} />
-            <span className={`text-lg font-bold ${learner.id === active?.id ? "text-brand" : "text-muted"}`}>
-              {learner.id === active?.id ? "Practising now" : `Child ${i + 1}`}
+            <Avatar avatar={learner.avatar} size="lg" selected={practising} />
+            <span className={`text-lg font-bold ${practising ? "text-brand" : "text-muted"}`}>
+              {practising ? "Practising now" : `Child ${i + 1}`}
             </span>
           </button>
-        ))}
+          );
+        })}
         <button
           onClick={() => setAdding((a) => !a)}
           className="flex flex-col items-center gap-2 rounded-3xl p-2 hover:bg-lavender"
@@ -3653,9 +4346,10 @@ export default function WhoIsPractising() {
       </div>
 
       {adding && (
-        <div className="mx-auto mt-8 max-w-xl rounded-3xl bg-mint p-5 text-center">
+        <div className="mx-auto mt-8 max-w-3xl rounded-3xl bg-mint p-5 text-center">
           <h2 className="font-sans text-xl font-bold text-green">Choose a picture</h2>
-          <div className="mt-3 flex max-h-[22rem] flex-wrap justify-center gap-3 overflow-y-auto p-1">
+          {/* 36 pictures: 9 columns by 4 rows, so every row is full (6 by 6 on a narrow screen). */}
+          <div className="mt-3 grid grid-cols-6 justify-items-center gap-3 p-1 sm:grid-cols-9">
             {profiles.AVATARS.map((avatar) => (
               <button
                 key={avatar}
@@ -3713,15 +4407,21 @@ export default function PickALesson() {
   const { learner, ready } = useActiveLearner();
 
   useEffect(() => {
-    if (ready && !learner) router.replace("/");
+    if (ready && learner === null) router.replace("/");
   }, [ready, learner, router]);
+
+  // Until the active child is known, the screen shows no picture.
+  let avatar = "";
+  if (learner !== null) {
+    avatar = learner.avatar;
+  }
 
   return (
     <Screen
       title="Pick a lesson"
-      subtitle={<>Tap a picture to choose {learner?.avatar}&apos;s lesson.</>}
+      subtitle={<>Tap a picture to choose {avatar}&apos;s lesson.</>}
       back="/"
-      avatar={learner?.avatar}
+      avatar={avatar}
     >
       <div className="mt-12 flex flex-wrap justify-center gap-8">
         {LESSONS.map((lesson) => (
@@ -3763,6 +4463,7 @@ import { useActiveLearner } from "@/components/useActiveLearner";
 import * as audio from "@/lib/audio";
 import { LESSONS } from "@/lib/catalogue";
 import * as settings from "@/lib/settings";
+import * as stages from "@/lib/stages";
 import type { DrawingStage, SettingName, Settings } from "@/lib/types";
 
 /** The part of the web address that names the lesson, e.g. "square" in /lesson/square. */
@@ -3776,18 +4477,6 @@ type RouteParams = {
 // change any of them first. The values are the nine adult-set values of
 // BR-008: three up front, as in the prototype, and the rest under "More
 // settings".
-
-/** A stage the adult can choose to start at, with its name on screen. */
-interface StageOption {
-  stage: DrawingStage;
-  label: string;
-}
-
-const STAGES: StageOption[] = [
-  { stage: "T", label: "Full outline" },
-  { stage: "E", label: "Endpoints only" },
-  { stage: "I", label: "On my own" },
-];
 
 const MORE: SettingName[] = [
   "stagePass",
@@ -3873,8 +4562,8 @@ export default function LessonReady() {
   const [talks, setTalks] = useState(true);
 
   useEffect(() => {
-    if (ready && (!learner || !lesson)) router.replace("/");
-    if (learner) {
+    if (ready && (learner === null || lesson === undefined)) router.replace("/");
+    if (learner !== null) {
       const loaded = settings.load(learner.id);
       setSaved(loaded);
       setValues(loaded);
@@ -3882,9 +4571,14 @@ export default function LessonReady() {
     }
   }, [ready, learner, lesson, router]);
 
-  if (!learner || !lesson) return null;
+  if (learner === null || lesson === undefined) return null;
 
-  const set = (name: SettingName, value: number) => setValues((v) => ({ ...v, [name]: value }));
+  /** Changes one value. React needs a new object to redraw, so the values are copied first. */
+  const set = (name: SettingName, value: number) => {
+    const next = settings.copySettings(values);
+    next[name] = value;
+    setValues(next);
+  };
   const bad = settings.check(values);
   const brokenRules = RULES.filter((rule) => rule.names.every((n) => bad.includes(n)));
   const changed = settings.SETTING_NAMES.some((n) => values[n] !== saved[n]);
@@ -3892,7 +4586,8 @@ export default function LessonReady() {
   const begin = async () => {
     if (bad.length > 0) return;
     // Starting a lesson, and changing saved values, need the adult check (SAF-RAY-001, SAF-RAY-008).
-    if (!(await ask())) return;
+    const passed = await ask();
+    if (!passed) return;
     if (changed) settings.save(learner.id, values);
     if (talks !== settings.audio(learner.id)) settings.setAudio(learner.id, talks);
     audio.setEnabled(talks);
@@ -3933,7 +4628,8 @@ export default function LessonReady() {
           <section className="pb-5">
             <h2 className="font-sans text-2xl font-bold">{learner.avatar} starts at:</h2>
             <div className="mt-2 grid grid-cols-3 gap-3" role="radiogroup" aria-label="Starting step">
-              {STAGES.map(({ stage, label }, i) => {
+              {stages.DRAWING_STAGES.map((stage) => {
+                const step = stages.info(stage);
                 const selected = start === stage;
                 return (
                   <button
@@ -3947,7 +4643,7 @@ export default function LessonReady() {
                     }`}
                   >
                     <span className="absolute top-2 left-2 flex h-7 w-7 items-center justify-center rounded-full border-2 border-edge bg-white text-sm font-bold">
-                      {i + 1}
+                      {step.number}
                     </span>
                     {selected && (
                       <span className="absolute top-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-brand text-sm font-bold text-white">
@@ -3955,7 +4651,7 @@ export default function LessonReady() {
                       </span>
                     )}
                     <StageGuide figure={lesson.figure} stage={stage} className="mx-auto h-16 w-16" />
-                    <span className="text-lg font-bold">{label}</span>
+                    <span className="text-lg font-bold">{step.name}</span>
                   </button>
                 );
               })}
@@ -4105,9 +4801,9 @@ import { StrokePreview } from "./StrokePreview";
 // examples are made from the scoring itself, so they are always true to it.
 
 export const NEATNESS = [
-  { mark: 70, name: "Low", text: "Moves on even with a lot of extra lines. Good when just starting." },
-  { mark: 80, name: "Medium", text: "Moves on when most of the lines are on the shape." },
-  { mark: 90, name: "High", text: "Moves on only when nearly every line is on the shape. Can feel hard." },
+  { mark: 70, name: "Low", text: "Moves on even when many lines wander away from the shape. Good when just starting." },
+  { mark: 80, name: "Medium", text: "Moves on when most of the lines stay close to the shape." },
+  { mark: 90, name: "High", text: "Moves on only when nearly every line stays close to the shape. Can feel hard." },
 ];
 
 interface NeatnessInfoProps {
@@ -4124,7 +4820,8 @@ export function NeatnessInfo({ figure, avatar, onClose }: NeatnessInfoProps) {
         <h2 className="text-3xl font-bold">Neatness</h2>
         <p className="mt-2 text-lg">
           How neat {avatar}&apos;s drawing has to be before the lesson moves on to the next step. Every part of the
-          shape always has to be drawn. Neatness sets how many lines may lie away from the shape.
+          shape always has to be drawn, and lines close to the shape always count. Neatness sets how much of the
+          drawing may wander further away: a wobble that goes past the shape, or an extra line.
         </p>
         <p className="mt-4 font-bold text-muted">The messiest drawing that still moves on:</p>
         <div className="mt-3 grid gap-4 sm:grid-cols-3">
@@ -4160,7 +4857,7 @@ export function NeatnessInfo({ figure, avatar, onClose }: NeatnessInfoProps) {
 This is the one screen where everything from parts 3 to 8 meets. It is long, but it only does five things.
 
 1. **Starts the lesson.** When the screen opens, it creates one `LessonControl`, calls `select` with the active child and their settings, and keeps it for as long as the screen is open. Leaving the screen calls `stop`.
-2. **Sends it the child's input.** `onStroke` passes each finished stroke to `addStroke`. A timer calls `tick` twice a second (every 500 ms). The same timer starts practice when the demonstration has played (it draws the shape once over `DEMO_DRAW_MS`, 4 s, then holds the finished shape for `DEMO_HOLD_MS`, 1 s), and makes the arrow at the dots go all the way round after eight seconds with nothing drawn.
+2. **Sends it the child's input.** `onStroke` passes each finished stroke to `addStroke`. A timer calls `tick` twice a second (every 500 ms). The same timer starts practice when the demonstration has played (it draws the shape once over `DEMO_DRAW_MS`, 4 s, then holds the finished shape for `DEMO_HOLD_MS`, 1 s).
 3. **Shows what comes back.** `show` takes each report. For a hint it lights up what is missing and leaves the drawing alone. For an attempt that ended it holds the drawing on screen for a moment (2.5 or 5 seconds), plays the chime or tune, then clears the canvas.
 4. **Chooses what the helper says.** `bubble` is the latest feedback, or else the line for the stage, and it is spoken aloud whenever it changes.
 5. **Waits for the adult.** While the adult check or the go-back card is open, `paused` is set, and the timer does nothing: the adult's time is not the child's pause.
@@ -4188,13 +4885,14 @@ import * as audio from "@/lib/audio";
 import * as catalogue from "@/lib/catalogue";
 import { tolerance } from "@/lib/evaluation";
 import { problemFeedback, feedback, stageLine } from "@/lib/feedback";
-import { apply, applyAll, distance, inverse, length, toPath } from "@/lib/geometry";
-import { DEMO_MS, FULL_ARROW_MS, MAX_HINTS, SHOW_NOT_PASSED_MS, SHOW_PASSED_MS, TICK_MS } from "@/lib/constants";
+import { apply, applyAll, distance, inverse, toPath } from "@/lib/geometry";
+import { DEMO_MS, MAX_HINTS, SHOW_NOT_PASSED_MS, SHOW_PASSED_MS, TICK_MS } from "@/lib/constants";
 import { LessonControl } from "@/lib/lessonControl";
 import * as profiles from "@/lib/profiles";
 import { records } from "@/lib/records";
 import * as settings from "@/lib/settings";
-import type { DrawingProblem, DrawingStage, Figure, Fit, Guide, Path, Point, Report, Stage, Stroke } from "@/lib/types";
+import * as stages from "@/lib/stages";
+import type { DrawingProblem, DrawingProblemKind, DrawingStage, Evaluation, Figure, Fit, Guide, Path, Point, Report, Stage, Stroke } from "@/lib/types";
 
 /** The part of the web address that names the lesson, e.g. "square" in /lesson/square. */
 // A `type`, not an `interface`: Next.js needs this form for useParams.
@@ -4208,13 +4906,11 @@ type RouteParams = {
 // twice a second. All the rules live in lib/lessonControl.ts; nothing here
 // decides a pass.
 
-const ORDER: Stage[] = ["D", "T", "E", "I"];
-const STEP_LABELS = ["Watch", "Full outline", "Endpoints only", "On my own"];
-const STEP: Record<DrawingStage, { number: number; name: string }> = {
-  T: { number: 1, name: "Full outline" },
-  E: { number: 2, name: "Endpoints only" },
-  I: { number: 3, name: "On my own" },
-};
+/**
+ * The names on the progress trail: one pair of prints for each drawing stage,
+ * in order. The demonstration has none, so the trail is all grey while it plays.
+ */
+const STEP_LABELS: string[] = stages.DRAWING_STAGES.map((stage) => stages.info(stage).name);
 const NO_GUIDE: Guide = { outline: [], endpoints: [] };
 const NO_FIT: Fit = { scale: 1, dx: 0, dy: 0 };
 
@@ -4242,11 +4938,12 @@ function undrawn(part: Path, drawn: Path[], tol: number): Path[] {
 export default function LessonPage() {
   const { id } = useParams<RouteParams>();
   const router = useRouter();
-  const { ask, dialog } = useAdultCheck();
+  const adultCheckDialog = useAdultCheck();
   const control = useRef<LessonControl | null>(null);
   const lastInput = useRef<number | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
   const [, refresh] = useReducer((n: number) => n + 1, 0);
+  /** The picture of the child who is practising. */
   const [avatar, setAvatar] = useState("");
   const [strokes, setStrokesState] = useState<Stroke[]>([]);
   const [report, setReport] = useState<Report | null>(null);
@@ -4264,7 +4961,6 @@ export default function LessonPage() {
   const hinted = useRef(false);
   /** When the current stage came up, for the demonstration and the arrow. */
   const stageSince = useRef(Date.now());
-  const [arrowFull, setArrowFull] = useState(false);
   const [celebrate, setCelebrate] = useState(false);
 
   const setStrokes = (next: Stroke[]) => {
@@ -4275,13 +4971,18 @@ export default function LessonPage() {
   // Start the lesson for the active child, with the child's settings as they are now.
   useEffect(() => {
     const learner = profiles.active();
-    if (!learner || !catalogue.LESSONS.some((l) => l.id === id)) {
+    if (learner === null || !catalogue.LESSONS.some((l) => l.id === id)) {
       router.replace("/");
       return;
     }
-    const start = new URLSearchParams(window.location.search).get("start");
-    const c = new LessonControl({ records });
-    c.select(learner.id, id, start === "E" || start === "I" ? start : "T", settings.load(learner.id));
+    // The starting stage comes from the web address, for example /lesson/square?start=E.
+    const asked = new URLSearchParams(window.location.search).get("start");
+    let start: DrawingStage = "T";
+    if (asked === "E" || asked === "I") {
+      start = asked;
+    }
+    const c = new LessonControl({ records: records });
+    c.select(learner.id, id, start, settings.load(learner.id));
     control.current = c;
     stageSince.current = Date.now();
     audio.setEnabled(settings.audio(learner.id));
@@ -4300,7 +5001,9 @@ export default function LessonPage() {
    * (With a guide the two are the same place.)
    */
   const highlight = useCallback((problems: DrawingProblem[], fit: Fit) => {
-    const figure: Figure = catalogue.lesson(control.current!.lessonId).figure;
+    const c = control.current;
+    if (c === null) return;
+    const figure: Figure = catalogue.lesson(c.lessonId).figure;
     const back = inverse(fit);
     const drawn = applyAll(fit, strokesRef.current.map(toPath));
     setGlow(
@@ -4321,14 +5024,14 @@ export default function LessonPage() {
     (r: Report, stageOfAttempt: Stage) => {
       if (r.feedback.length === 0) return;
       setReport(r);
-      const c = control.current!;
-      if (r.feedback[0] === "checkIn") return;
+      const c = control.current;
+      if (c === null || r.feedback[0] === "checkIn") return;
 
       if (r.feedback[0] === "fillIn") {
         // A hint: the drawing stays and the child can go on drawing. What is
         // missing glows until they finish it or the attempt ends.
         hinted.current = true;
-        highlight(r.problems, c.attempt?.last?.fit ?? NO_FIT);
+        highlight(r.problems, fitOf(currentEvaluation(c)));
         return;
       }
 
@@ -4339,7 +5042,7 @@ export default function LessonPage() {
         setMarks([]);
         audio.chime();
       } else {
-        highlight(r.problems, c.lastFinal?.fit ?? NO_FIT);
+        highlight(r.problems, fitOf(lastEvaluation(c)));
       }
       if (r.feedback.includes("lessonComplete") || r.feedback.includes("lessonEnded")) audio.tune();
       // A child who has already been shown the glow does not need it held up as long again.
@@ -4355,7 +5058,6 @@ export default function LessonPage() {
         setShowing(false);
         setShownStage(null);
         setCelebrate(false);
-        setArrowFull(false);
         setReport((current) => (current === r ? null : current));
         lastInput.current = Date.now(); // the idle clocks start again once the child can draw
         stageSince.current = Date.now();
@@ -4379,10 +5081,6 @@ export default function LessonPage() {
         refresh();
         return;
       }
-      // With only the dots to go by and nothing drawn for a while, the arrow goes all the way round.
-      if (running && stage === "E" && strokesRef.current.length === 0) {
-        setArrowFull(Date.now() - Math.max(lastInput.current ?? 0, stageSince.current) >= FULL_ARROW_MS);
-      }
       show(c.tick(lastInput.current), stage);
       refresh();
     }, TICK_MS);
@@ -4403,11 +5101,20 @@ export default function LessonPage() {
   if (!c) return null;
   const lesson = catalogue.lesson(c.lessonId);
   const running = c.status === "active" || c.status === "suggested";
-  const live = c.attempt?.last ?? (showing ? c.lastFinal : null);
+  // The evaluation the demo panel shows: the attempt in progress, or the one just finished while it is on screen.
+  let live = currentEvaluation(c);
+  if (live === null && showing) {
+    live = lastEvaluation(c);
+  }
   const suggested = c.status === "suggested";
   // The guide on screen: the current stage's, or, while a finished attempt is
   // still showing, the one that attempt was drawn over.
-  const guideStage = shownStage ?? (running ? c.stage : "D");
+  let guideStage: Stage = "D";
+  if (shownStage !== null) {
+    guideStage = shownStage;
+  } else if (running) {
+    guideStage = c.stage;
+  }
   const guide = guideStage === "D" ? NO_GUIDE : catalogue.guide(c.lessonId, guideStage);
 
   // What the helper says: the latest feedback, or else the line for this stage.
@@ -4418,24 +5125,30 @@ export default function LessonPage() {
       : stageLine(c.stage);
   line.current = bubble;
   // Under the bubble: what was seen in the drawing. Not after a hint, where the bubble already says it.
-  const hints =
-    report && running && report.feedback[0] !== "fillIn" ? [...new Set(report.problems.map((d) => d.kind))] : [];
+  const hints: DrawingProblemKind[] = [];
+  if (report !== null && running && report.feedback[0] !== "fillIn") {
+    for (const problem of report.problems) {
+      if (!hints.includes(problem.kind)) {
+        hints.push(problem.kind); // each kind once
+      }
+    }
+  }
   // With a guide: a green dot where the drawing starts, as in the demonstration.
   const drawing = running && !showing && c.stage !== "D";
   const startDot = drawing && (c.stage === "T" || c.stage === "E") ? lesson.figure.parts[0][0] : undefined;
-  // With only the dots to go by, an arrow travels from the start dot to the next dot, to show which
-  // way to go. If nothing is drawn for a while, it goes on round the whole shape, dot to dot.
-  const outline = lesson.figure.parts.flat();
+  // With only the dots to go by, an arrow travels from the start dot to the next dot, rests, then
+  // goes from that dot to the next, and so on round the shape, to show which way to go.
   const arrowOn = drawing && c.stage === "E" && strokes.length === 0;
 
   const onStroke = (stroke: Stroke) => {
     if (!running || c.stage === "D") return;
     const stage = c.stage;
-    setStrokes([...strokesRef.current, stroke]);
+    setStrokes(strokesRef.current.concat([stroke]));
     const r = c.addStroke(stroke);
     // After a hint, the glow follows the drawing: what has been filled in stops glowing.
-    if (r.feedback.length === 0 && hinted.current && c.attempt?.last) {
-      highlight(c.attempt.missing(), c.attempt.last.fit);
+    const now = currentEvaluation(c);
+    if (r.feedback.length === 0 && hinted.current && c.attempt !== null && now !== null) {
+      highlight(c.attempt.missing(), now.fit);
     }
     show(r, stage);
     refresh();
@@ -4446,21 +5159,23 @@ export default function LessonPage() {
    * at the check is not the child's pause, so no attempt ends and no idle
    * clock runs.
    */
-  const adultCheck = async () => {
+  const adultCheck = async (): Promise<boolean> => {
     paused.current = true;
-    const passed = await ask();
+    const passed = await adultCheckDialog.ask();
     paused.current = false;
     lastInput.current = Date.now();
     return passed;
   };
 
+  /** Opens the go-back card, after the adult check. The lesson waits while it is open. */
   const openCard = async () => {
-    if (!(await adultCheck())) return; // only an adult can answer (SAF-RAY-001)
+    const passed = await adultCheck();
+    if (!passed) return; // only an adult can answer (SAF-RAY-001)
     paused.current = true;
     setCard(true);
   };
 
-  const answer = (accept: boolean, stage?: DrawingStage) => {
+  const answer = (accept: boolean, stage: DrawingStage | null) => {
     c.answerSuggestion(accept, stage);
     if (accept) setStrokes([]);
     setReport(null);
@@ -4470,8 +5185,10 @@ export default function LessonPage() {
     refresh();
   };
 
+  /** Leaves the lesson for another screen, after the adult check. */
   const leave = async (to: string) => {
-    if (await adultCheck()) router.push(to);
+    const passed = await adultCheck();
+    if (passed) router.push(to);
   };
 
   const childButton =
@@ -4480,35 +5197,33 @@ export default function LessonPage() {
   return (
     <>
       <Frame brand={false} className="!p-4 sm:!p-5">
-        <div className="flex items-start justify-between">
-          <div>
-            <Footprints
-              reached={c.ending === "completed" ? 3 : ORDER.indexOf(c.stage)}
-              labels={STEP_LABELS}
-              avatar={avatar}
-            />
-            {/* Without the outline, a small picture reminds the child what to draw. */}
-            {running && (c.stage === "E" || c.stage === "I") && (
-              <div className="mt-3 flex h-20 w-20 items-center justify-center rounded-2xl border-2 border-edge bg-white">
-                <LessonIcon figure={lesson.figure} className="h-14 w-14" />
+        {/* The progress trail, with a small picture beside it at every stage that reminds the child
+            what to draw. The row keeps its height when the picture is gone, so nothing moves. */}
+        <div className="flex min-h-16 items-center justify-between gap-6">
+          <div className="flex items-center gap-6">
+            <Footprints reached={reachedStep(c)} labels={STEP_LABELS} avatar={avatar} />
+            {running && (
+              <div className="flex h-16 w-16 items-center justify-center rounded-2xl border-2 border-edge bg-white">
+                <LessonIcon figure={lesson.figure} className="h-11 w-11" />
               </div>
             )}
           </div>
-          {avatar && <Avatar avatar={avatar} />}
+          {avatar !== "" && <Avatar avatar={avatar} />}
         </div>
 
         {/* The drawing area: as big as the screen allows while staying square. Its width is the
-            smallest of the full width and the screen height minus about 14rem, which is the room
-            the progress trail above and the helper below need. dvh is the visible height, so the
-            browser's own toolbar on a tablet is not counted. Never smaller than 22rem. */}
-        <div className="relative mx-auto -mt-4 w-full max-w-[min(100%,max(22rem,calc(100dvh-14rem)))]">
+            smallest of the full width and the screen height minus about 16rem, which is the room
+            the progress trail above and the helper below need. dvh is the visible height,
+            so the browser's own toolbar on a tablet is not counted. Never smaller than 22rem. The
+            area starts below the trail, so it never covers the footsteps. */}
+        <div className="relative mx-auto mt-3 w-full max-w-[min(100%,max(22rem,calc(100dvh-16rem)))]">
           <div className={`relative min-w-0 flex-1 ${celebrate ? "pop-gently" : ""}`}>
             <DrawingCanvas
               guide={guide}
               startDot={startDot}
               arrow={
                 arrowOn
-                  ? { path: outline, reach: arrowFull ? length(outline) : length(lesson.figure.parts[0]) }
+                  ? { legs: lesson.figure.parts }
                   : undefined
               }
               strokes={strokes}
@@ -4528,7 +5243,7 @@ export default function LessonPage() {
               }}
               onInput={(t) => {
                 lastInput.current = t;
-                if (report?.feedback[0] === "checkIn") setReport(null);
+                if (report !== null && report.feedback[0] === "checkIn") setReport(null);
               }}
             />
 
@@ -4580,65 +5295,19 @@ export default function LessonPage() {
 
       {/* The go-back suggestion (UC-005). It waits behind the Grown-ups button, which appears when a
           suggestion is pending, and never blocks practice. Nothing is said to the child about it. */}
-      {card && suggested && c.stage !== "D" && c.stage !== "T" && (
-        <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-ink/40 p-4"
-          role="dialog"
-          aria-label="Go back a step?"
-        >
-          <div className="w-full max-w-2xl rounded-3xl border border-edge shadow-card bg-white p-6 sm:p-8">
-            <p className="flex items-center gap-2 text-xl font-bold">
-              <LockIcon className="h-6 w-6" />
-              Grown-ups
-            </p>
-            <p className="mt-3 text-2xl">
-              {avatar} has tried step {STEP[c.stage].number}, &ldquo;{STEP[c.stage].name}&rdquo;, {c.streak} times in a
-              row.
-            </p>
-            <div className="mt-4 flex flex-wrap items-center gap-4">
-              <StepTile figure={lesson.figure} stage={c.stage} caption="Now" />
-              <span className="text-4xl" aria-hidden="true">
-                →
-              </span>
-              <StepTile figure={lesson.figure} stage="T" caption="Back to" strong />
-              {c.stage === "I" && <StepTile figure={lesson.figure} stage="E" caption="Or back to" strong />}
-            </div>
-            <p className="mt-5 text-2xl">Go back to an earlier step?</p>
-            <div className="mt-3 flex flex-wrap gap-3">
-              <button
-                onClick={() => answer(true, "T")}
-                className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
-              >
-                Yes, go back to step 1
-              </button>
-              {c.stage === "I" && (
-                <button
-                  onClick={() => answer(true, "E")}
-                  className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
-                >
-                  Yes, go back to step 2
-                </button>
-              )}
-              <button
-                onClick={() => answer(false)}
-                className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
-              >
-                No, keep trying step {STEP[c.stage].number}
-              </button>
-            </div>
-            <p className="mt-4 text-muted">Either way, {avatar} carries on alone once you hand the tablet back.</p>
-            <button
-              onClick={() => {
-                setCard(false);
-                paused.current = false;
-                lastInput.current = Date.now();
-              }}
-              className="mt-3 font-bold text-brand underline"
-            >
-              Decide later
-            </button>
-          </div>
-        </div>
+      {card && suggested && c.stage !== "D" && (
+        <GoBackCard
+          figure={lesson.figure}
+          stage={c.stage}
+          streak={c.streak}
+          avatar={avatar}
+          onAnswer={answer}
+          onLater={() => {
+            setCard(false);
+            paused.current = false;
+            lastInput.current = Date.now();
+          }}
+        />
       )}
 
       {/* For the demonstration to the teaching team, not for the child. */}
@@ -4655,7 +5324,7 @@ export default function LessonPage() {
             <Item label="Result so far" value={live ? Math.round(live.result) : "none"} />
             <Item label="Figure drawn" value={live ? `${Math.round(live.drawn * 100)}%` : "none"} />
             <Item label="Drawing on figure" value={live ? `${Math.round(live.onFigure * 100)}%` : "none"} />
-            <Item label="Class" value={live?.class ?? "none"} />
+            <Item label="Class" value={live !== null ? live.class : "none"} />
             <Item label="Failed at this stage" value={`${c.failed} of ${c.settings.attemptLimit}`} />
             <Item label="Attempts at this stage" value={`${c.evaluable} of ${c.settings.attemptLimitMax}`} />
             <Item label="Failed in a row" value={`${c.streak} (suggest at ${c.settings.failStreak})`} />
@@ -4664,14 +5333,14 @@ export default function LessonPage() {
               value={c.extended ? `${c.sinceExtension} of ${c.settings.attemptExtension} used` : "not given"}
             />
             <Item label="Attempt ends after" value={`${c.settings.attemptIdle} s with no drawing`} />
-            <Item label="Hints this attempt" value={`${c.attempt?.hints ?? 0} of ${MAX_HINTS}`} />
+            <Item label="Hints this attempt" value={`${c.attempt !== null ? c.attempt.hints : 0} of ${MAX_HINTS}`} />
             {c.unsaved > 0 && (
               <Item label="Records not saved" value={`${c.unsaved} (this browser's storage is full)`} />
             )}
           </dl>
         )}
       </div>
-      {dialog}
+      {adultCheckDialog.dialog}
     </>
   );
 }
@@ -4695,12 +5364,12 @@ function StepTile({
         className={`relative h-28 w-28 rounded-2xl bg-white ${strong ? "border-4 border-brand" : "border-2 border-edge"}`}
       >
         <span className="absolute top-1.5 left-1.5 flex h-7 w-7 items-center justify-center rounded-full border-2 border-edge bg-white text-sm font-bold">
-          {STEP[stage].number}
+          {stages.info(stage).number}
         </span>
         <StageGuide figure={figure} stage={stage} className="h-full w-full p-3" />
       </div>
       <p className="mt-1 text-muted">
-        {caption}: {STEP[stage].name}
+        {caption}: {stages.info(stage).name}
       </p>
     </div>
   );
@@ -4719,6 +5388,113 @@ function Item({ label, value }: ItemProps) {
     </div>
   );
 }
+
+/** The evaluation of the attempt in progress, or null if nothing has been drawn in it. */
+function currentEvaluation(c: LessonControl): Evaluation | null {
+  if (c.attempt === null) {
+    return null;
+  }
+  return c.attempt.last;
+}
+
+/** The evaluation of the attempt that ended last, or null. */
+function lastEvaluation(c: LessonControl): Evaluation | null {
+  if (c.lastAttempt === null) {
+    return null;
+  }
+  return c.lastAttempt.last;
+}
+
+/** How the drawing was laid over the figure, or no change at all if there is no evaluation. */
+function fitOf(evaluation: Evaluation | null): Fit {
+  if (evaluation === null) {
+    return NO_FIT;
+  }
+  return evaluation.fit;
+}
+
+/**
+ * The step reached on the progress trail: -1 during the demonstration (no
+ * prints yet), 0 at the first drawing stage, and the last step once the
+ * lesson is complete.
+ */
+function reachedStep(c: LessonControl): number {
+  if (c.ending === "completed") {
+    return stages.DRAWING_STAGES.length - 1;
+  }
+  if (c.stage === "D") {
+    return -1;
+  }
+  return stages.DRAWING_STAGES.indexOf(c.stage);
+}
+
+interface GoBackCardProps {
+  figure: Figure;
+  /** The stage the child is stuck at. */
+  stage: DrawingStage;
+  /** How many attempts in a row did not pass. */
+  streak: number;
+  /** The picture of the child who is practising. */
+  avatar: string;
+  /** The adult's answer: accept with the stage to go back to, or decline with null. */
+  onAnswer: (accept: boolean, stage: DrawingStage | null) => void;
+  onLater: () => void;
+}
+
+/**
+ * The go-back suggestion (UC-005). It waits behind the Grown-ups button,
+ * which appears when a suggestion is pending, and never blocks practice.
+ * Nothing is said to the child about it. There is one button for each
+ * earlier drawing stage, so a new stage would need no change here.
+ */
+function GoBackCard({ figure, stage, streak, avatar, onAnswer, onLater }: GoBackCardProps) {
+  const now = stages.info(stage);
+  const choices = stages.earlier(stage);
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/40 p-4" role="dialog" aria-label="Go back a step?">
+      <div className="w-full max-w-2xl rounded-3xl border border-edge shadow-card bg-white p-6 sm:p-8">
+        <p className="flex items-center gap-2 text-xl font-bold">
+          <LockIcon className="h-6 w-6" />
+          Grown-ups
+        </p>
+        <p className="mt-3 text-2xl">
+          {avatar} has tried step {now.number}, &ldquo;{now.name}&rdquo;, {streak} times in a row.
+        </p>
+        <div className="mt-4 flex flex-wrap items-center gap-4">
+          <StepTile figure={figure} stage={stage} caption="Now" />
+          <span className="text-4xl" aria-hidden="true">
+            →
+          </span>
+          {choices.map((earlier) => (
+            <StepTile key={earlier} figure={figure} stage={earlier} caption="Back to" strong />
+          ))}
+        </div>
+        <p className="mt-5 text-2xl">Go back to an earlier step?</p>
+        <div className="mt-3 flex flex-wrap gap-3">
+          {choices.map((earlier) => (
+            <button
+              key={earlier}
+              onClick={() => onAnswer(true, earlier)}
+              className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
+            >
+              Yes, go back to step {stages.info(earlier).number}
+            </button>
+          ))}
+          <button
+            onClick={() => onAnswer(false, null)}
+            className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
+          >
+            No, keep trying step {now.number}
+          </button>
+        </div>
+        <p className="mt-4 text-muted">Either way, {avatar} carries on alone once you hand the tablet back.</p>
+        <button onClick={onLater} className="mt-3 font-bold text-brand underline">
+          Decide later
+        </button>
+      </div>
+    </div>
+  );
+}
 ```
 
 ### Grown-ups (S4)
@@ -4733,7 +5509,7 @@ Two large buttons, reached through the adult check.
 "use client";
 
 import Link from "next/link";
-import { HistoryIcon, LockIcon, PlayIcon } from "@/components/icons";
+import { HistoryIcon, LockIcon, PlayIcon, type IconProps } from "@/components/icons";
 import { Screen } from "@/components/Screen";
 
 // S4 "Grown-ups". Kept apart from the child's screens, with two large
@@ -4741,7 +5517,16 @@ import { Screen } from "@/components/Screen";
 // reached through the adult check, from "Who's practising?" or the end of a
 // lesson.
 
-const CHOICES = [
+/** One of the large buttons on this screen. */
+interface Choice {
+  href: string;
+  title: string;
+  text: string;
+  Icon: (props: IconProps) => React.ReactNode;
+  tint: string;
+}
+
+const CHOICES: Choice[] = [
   { href: "/", title: "Start a lesson", text: "Choose a child and a lesson", Icon: PlayIcon, tint: "bg-lavender" },
   { href: "/records", title: "Practice history", text: "See past lessons and every attempt", Icon: HistoryIcon, tint: "bg-mint" },
 ];
@@ -4758,18 +5543,18 @@ export default function GrownUps() {
       subtitle="What would you like to do?"
     >
       <div className="mx-auto mt-10 max-w-2xl space-y-8">
-        {CHOICES.map(({ href, title, text, Icon, tint }) => (
+        {CHOICES.map((choice) => (
           <Link
-            key={href}
-            href={href}
+            key={choice.href}
+            href={choice.href}
             className="flex items-center gap-6 rounded-3xl border-2 border-edge bg-white p-8 hover:bg-lavender"
           >
-            <span className={`flex h-20 w-20 shrink-0 items-center justify-center rounded-full ${tint}`}>
-              <Icon className="h-10 w-10" />
+            <span className={`flex h-20 w-20 shrink-0 items-center justify-center rounded-full ${choice.tint}`}>
+              <choice.Icon className="h-10 w-10" />
             </span>
             <span>
-              <span className="block text-3xl font-bold">{title}</span>
-              <span className="mt-1 block text-xl text-muted">{text}</span>
+              <span className="block text-3xl font-bold">{choice.title}</span>
+              <span className="mt-1 block text-xl text-muted">{choice.text}</span>
             </span>
           </Link>
         ))}
@@ -4799,6 +5584,7 @@ import * as catalogue from "@/lib/catalogue";
 import { problemFeedback } from "@/lib/feedback";
 import * as profiles from "@/lib/profiles";
 import * as records from "@/lib/records";
+import * as stages from "@/lib/stages";
 import type { AttemptRecord, Ending, Learner, LessonRecord, Stage } from "@/lib/types";
 
 // "Practice history" (in the place of the prototype's S5). For one child:
@@ -4806,12 +5592,10 @@ import type { AttemptRecord, Ending, Learner, LessonRecord, Stage } from "@/lib/
 // strokes, step, outcome, result and the problems seen (FR-REC-001 to
 // FR-REC-010). The SRS's progress summary is a later phase and is not here.
 
-const STAGE: Record<Stage, string> = {
-  D: "Demonstration",
-  T: "Full outline",
-  E: "Endpoints only",
-  I: "On my own",
-};
+/** The name of a stage, from lib/stages.ts. */
+function stageName(stage: Stage): string {
+  return stages.info(stage).name;
+}
 
 const ENDING: Record<Ending, string> = {
   inProgress: "In progress",
@@ -4843,17 +5627,26 @@ export default function PracticeRecords() {
   useEffect(() => {
     const all = profiles.learners();
     setLearners(all);
-    if (ready) setShown((s) => s ?? active ?? all[0] ?? null);
+    if (!ready) return;
+    // Keep the child already shown; otherwise show the one practising, or else the first.
+    setShown((current) => {
+      if (current !== null) return current;
+      if (active !== null) return active;
+      if (all.length > 0) return all[0];
+      return null;
+    });
   }, [ready, active]);
 
   useEffect(() => {
-    if (!shown) return;
-    setLessons(
-      records
-        .lessonRecords(shown.id)
-        .reverse()
-        .map((record) => ({ record, attempts: records.attempts(shown.id, record.id) })),
-    );
+    if (shown === null) return;
+    const stories: LessonStory[] = records
+      .lessonRecords(shown.id)
+      .reverse()
+      .map((record) => {
+        const story: LessonStory = { record: record, attempts: records.attempts(shown.id, record.id) };
+        return story;
+      });
+    setLessons(stories);
   }, [shown]);
 
   return (
@@ -4862,17 +5655,20 @@ export default function PracticeRecords() {
       back="/grown-ups"
       right={
         <div className="flex gap-2">
-          {learners.map((learner, i) => (
+          {learners.map((learner, i) => {
+            const isShown = shown !== null && learner.id === shown.id;
+            return (
             <button
               key={learner.id}
               onClick={() => setShown(learner)}
               aria-label={`Show child ${i + 1}`}
-              aria-pressed={learner.id === shown?.id}
-              className={`rounded-2xl p-1 ${learner.id === shown?.id ? "border-2 border-edge" : "border-2 border-transparent"}`}
+              aria-pressed={isShown}
+              className={`rounded-2xl p-1 ${isShown ? "border-2 border-edge" : "border-2 border-transparent"}`}
             >
-              <Avatar avatar={learner.avatar} size="sm" selected={learner.id === shown?.id} />
+              <Avatar avatar={learner.avatar} size="sm" selected={isShown} />
             </button>
-          ))}
+            );
+          })}
         </div>
       }
     >
@@ -4880,10 +5676,12 @@ export default function PracticeRecords() {
       <p className="mt-6 rounded-2xl bg-panel px-5 py-4 text-xl">This shows practice, not an assessment.</p>
 
       <div>
-        {lessons.length === 0 && (
-          <p className="mt-6 text-center text-xl text-muted">{shown?.avatar} has no lessons yet.</p>
+        {lessons.length === 0 && shown !== null && (
+          <p className="mt-6 text-center text-xl text-muted">{shown.avatar} has no lessons yet.</p>
         )}
-        {lessons.map(({ record, attempts }) => {
+        {lessons.map((story) => {
+          const record = story.record;
+          const attempts = story.attempts;
           const lesson = catalogue.lesson(record.lesson);
           return (
             <section key={record.id} className="mt-4 rounded-3xl border-2 border-edge p-5">
@@ -4895,8 +5693,8 @@ export default function PracticeRecords() {
               </h2>
               <dl className="mt-2 grid grid-cols-2 gap-x-6 gap-y-1 text-sm sm:grid-cols-3">
                 <Item label="How it ended" value={ENDING[record.ending]} />
-                <Item label="Started at" value={STAGE[record.start]} />
-                <Item label="Furthest step" value={STAGE[record.furthest]} />
+                <Item label="Started at" value={stageName(record.start)} />
+                <Item label="Furthest step" value={stageName(record.furthest)} />
                 <Item
                   label="Passes (outline / endpoints / own)"
                   value={`${record.passes.T} / ${record.passes.E} / ${record.passes.I}`}
@@ -4907,7 +5705,7 @@ export default function PracticeRecords() {
                   value={
                     record.suggestions.length === 0
                       ? "None"
-                      : record.suggestions.map((s) => `${STAGE[s.from]}: ${s.response}`).join("; ")
+                      : record.suggestions.map((s) => `${stageName(s.from)}: ${s.response}`).join("; ")
                   }
                 />
               </dl>
@@ -4917,7 +5715,7 @@ export default function PracticeRecords() {
                     <StrokePreview strokes={attempt.strokes} figure={lesson.figure} size="sm" />
                     <div className="text-sm">
                       <p className="font-bold">
-                        Attempt {i + 1}: {STAGE[attempt.stage]}
+                        Attempt {i + 1}: {stageName(attempt.stage)}
                       </p>
                       <p className="mt-1">
                         <span className={`rounded-full px-3 py-0.5 text-xs font-bold ${PILL[attempt.outcome]}`}>
@@ -5040,7 +5838,7 @@ export function StrokePreview({
 | A chance to finish | After the pause, a drawing with a side missing is kept and the child is shown what to finish. Finishing it passes, as one attempt, with the side recorded as corrected. With nothing drawn after the hint, the attempt ends at the next pause. A second hint is given only if the child drew, and then the attempt ends. A complete but messy drawing gets no hint. |
 | Not counted | Invalid input is neither saved nor counted. An interrupted attempt is saved as interrupted and not counted. A stylus lift alone does not end an attempt. |
 | Stopping | The lesson ends at the limit. One extension when improving, then the end. A pass during the extension still moves on. The cap is never passed. The adult's limit is used. |
-| Suggestion | Offered at the streak, never at trace, held back while improving. Declining needs a new streak. Accepting moves to the chosen earlier stage and keeps the furthest stage. A pass records it as ignored. The adult's streak is used. |
+| Suggestion | Offered at the streak, never at trace, held back while improving. Declining needs a new streak. Accepting moves to the chosen earlier stage and keeps the furthest stage. A stage entered again keeps the counts it had, so its limit is not reset. A pass records it as ignored. The adult's streak is used. |
 | Idle | The check-in appears once, then the lesson ends. |
 | Settings | The defaults are the middle of each range. Out of range is rejected. Both values of a broken rule are named. A value saved under an older, wider range takes the default when loaded. Saved values that break a rule between them fall back to the defaults. Only values changed from the default are saved. |
 | No guide | A stray mark far away does not spoil the fit. A square a little wider than tall passes; a long thin rectangle does not. A very small drawing is incomplete and reported as too small. A rectangle or an oval is reported as stretched, not as missing parts; a rectangle with a side missing is still reported as missing a part. The wrong shape does not pass even at the lowest pass mark. A smaller circle drawn anywhere passes. |
@@ -5056,7 +5854,7 @@ The tests read like the rules. `testHelpers.ts` makes prepared strokes and a rec
 // Helpers for the unit tests: prepared strokes and an in-memory record store.
 
 import type { RecordStore } from "./records";
-import type { AttemptRecord, Ending, Path, Point, Stage, Stroke, Suggestion, TimedPoint } from "./types";
+import type { DrawingStage, Ending, NewAttempt, Path, Point, Stage, Stroke, Suggestion, SuggestionResponse, TimedPoint } from "./types";
 
 /** A stroke through the given points, with extra points every 10 units, like real input. */
 export function stroke(...points: Point[]): Stroke {
@@ -5084,30 +5882,48 @@ export function squareStroke(dx = 0, dy = 0, scale = 1): Stroke {
   return stroke(p(250, 250), p(750, 250), p(750, 750), p(250, 750), p(250, 250));
 }
 
-export interface MemoryRecords extends RecordStore {
-  attempts: Omit<AttemptRecord, "id" | "lessonRecordId">[];
-  suggestions: Suggestion[];
-  extensions: number;
-  ending: Ending;
-  furthest: Stage;
+/** A record store that keeps everything in memory, so the tests can read what was saved. */
+export class MemoryRecords implements RecordStore {
+  attempts: NewAttempt[] = [];
+  suggestions: Suggestion[] = [];
+  extensions = 0;
+  ending: Ending = "inProgress";
+  furthest: Stage = "D";
+
+  startLesson(): string {
+    return "r1";
+  }
+
+  saveAttempt(recordId: string, attempt: NewAttempt): void {
+    this.attempts.push(attempt);
+  }
+
+  recordPass(): void {
+    // the tests read passes from the lesson, not from here
+  }
+
+  recordExtension(): void {
+    this.extensions += 1;
+  }
+
+  offerSuggestion(recordId: string, from: DrawingStage, at: number): number {
+    this.suggestions.push({ from: from, offeredAt: at, response: "pending", stage: null });
+    return this.suggestions.length - 1;
+  }
+
+  answerSuggestion(recordId: string, index: number, response: SuggestionResponse, stage: DrawingStage | null): void {
+    this.suggestions[index].response = response;
+    this.suggestions[index].stage = stage;
+  }
+
+  endLesson(recordId: string, ending: Ending, furthest: Stage): void {
+    this.ending = ending;
+    this.furthest = furthest;
+  }
 }
 
 export function memoryRecords(): MemoryRecords {
-  const m: MemoryRecords = {
-    attempts: [],
-    suggestions: [],
-    extensions: 0,
-    ending: "inProgress",
-    furthest: "D",
-    startLesson: () => "r1",
-    saveAttempt: (_r, a) => void m.attempts.push(a),
-    recordPass: () => {},
-    recordExtension: () => void (m.extensions += 1),
-    offerSuggestion: (_r, from, at) => m.suggestions.push({ from, offeredAt: at, response: "pending", stage: null }) - 1,
-    answerSuggestion: (_r, i, response, stage) => void Object.assign(m.suggestions[i], { response, stage }),
-    endLesson: (_r, ending, furthest) => void Object.assign(m, { ending, furthest }),
-  };
-  return m;
+  return new MemoryRecords();
 }
 ```
 
@@ -5292,7 +6108,14 @@ describe("evaluate: square", () => {
 describe("what an attempt notes about the drawing (FR-REC-003)", () => {
   const sides = catalogue.lesson("square").figure.parts.map(strokeOf);
   const attemptAt = (stage: DrawingStage) =>
-    new Attempt("square", stage, catalogue.lesson("square").figure, catalogue.problems("square", stage), 80, 5, evaluate);
+    new Attempt({
+      stage: stage,
+      figure: catalogue.lesson("square").figure,
+      allowed: catalogue.problems("square", stage),
+      stagePass: 80,
+      attemptIdle: 5,
+      evaluate: evaluate,
+    });
 
   it("with no guide, a square drawn one side at a time is not noted as off the shape along the way", () => {
     const attempt = attemptAt("I");
@@ -5672,7 +6495,7 @@ describe("go-back suggestion (FR-LRN-019, FR-LRN-033 to FR-LRN-036)", () => {
   it("declining keeps the stage and needs a whole new streak", () => {
     const h = harness("E");
     h.attempts(40, 40, 40, 40);
-    h.control.answerSuggestion(false);
+    h.control.answerSuggestion(false, null);
     expect(h.control.status).toBe("active");
     expect(h.control.stage).toBe("E");
     expect(h.control.failed).toBe(4); // the counts are kept
@@ -5690,6 +6513,23 @@ describe("go-back suggestion (FR-LRN-019, FR-LRN-033 to FR-LRN-036)", () => {
     expect(h.control.failed).toBe(0);
     expect(h.control.furthest).toBe("I");
     expect(h.records.suggestions[0]).toMatchObject({ response: "accepted", stage: "T" });
+  });
+
+  it("a stage entered again keeps the counts it had (SRS BR-002, Section 9.2)", () => {
+    const h = harness("E");
+    h.attempts(40, 40, 40, 40); // 4 failed at E, suggestion offered
+    h.control.answerSuggestion(true, "T");
+    expect(h.control.failed).toBe(0);
+    h.attempt(85); // pass at T: back to E
+    expect(h.control.stage).toBe("E");
+    expect(h.control.failed).toBe(4); // E's earlier failures still count towards its limit
+    expect(h.control.evaluable).toBe(4);
+    expect(h.control.streak).toBe(0); // the streak starts again
+    expect(h.control.history).toEqual([]); // and so do the results compared for improving
+    h.attempts(40, 40, 40);
+    expect(h.control.status).not.toBe("ended");
+    h.attempt(40); // the 8th failure at E: ATTEMPT_LIMIT
+    expect(h.control.ending).toBe("endedAtLimit");
   });
 
   it("a pass clears a pending suggestion and records it as ignored", () => {
@@ -5895,6 +6735,10 @@ The code follows one rule: **a class only for something that changes over time a
 | Data objects have no default values; a missing field does not compile | NFR-MAINT-002 | A forgotten field is caught by the compiler instead of silently taking a default. Where a field may really be absent it is marked optional (`?`) and is `undefined`, the closest thing to Java's `null`. |
 | `Settings` is an interface, with its defaults made by `defaults()` in `settings.ts` | BR-008 ("set to the middle of its range"); SAF-RAY-008 | The defaults are not typed in. Each one is worked out from its range (`RANGES`, the SRS's min and max): the middle of 70 to 90 is 80. So a range changes in one place and its default follows. `load()` starts from `defaults()` and keeps only the values the adult chose. `Settings` is also stored inside every saved attempt (`AttemptRecord.settings`, so the values used are kept with each attempt), and the settings screen holds a changed copy in React state while the adult edits; both need plain data, not a class. A `Settings` class with the defaults written as fields would repeat the numbers that `RANGES` already holds. |
 | The screens get plain objects in their props | React | React redraws a screen when it is given a new object. Changing a field of a class instance in place is not noticed, so the screen would not update. |
+| The stages are one list in `stages.ts` | NFR-MAINT-001; SRS Section 9.2 | The order, numbers and names of the stages, and which stage comes next or before, are written once. Lesson Control, the Lesson ready screen, the trail, the go-back card and the practice history all read them. |
+| The record store, the scoring and the clock are passed into `LessonControl` (`Deps`) | V&V Plan (rule tests with a given result) | This is dependency injection, as when a Java constructor takes an interface. The app passes the real record store, `evaluate` and `Date.now`; a test passes a stand-in that returns "this attempt scored 79", so exact boundaries can be tested. |
+| `catalogue`, `feedback`, `settings`, `geometry` and `stages` are modules of functions, not classes | NFR-MAINT-002 | They hold no state of their own (saved values live in the Storage module), so there is nothing for an object to protect. A Java reader can think of each file as a class with only static methods. |
+| Errors are thrown as short codes (`"noAttempt"`, `"attemptEnded"`, `"invalidSettings"`) | NFR-MAINT-002 | Each one is a screen calling the rules at the wrong time, which is a bug, not something to show the child. A short fixed code is easy to search for and to check in a test. |
 
 ### Who can do what
 
@@ -5915,9 +6759,9 @@ The code follows one rule: **a class only for something that changes over time a
 | A stylus held down, even held still, counts as drawing | FR-LRN-024 (the pause is "with no input after the last stroke") | Otherwise a child resting the stylus mid-line would have the attempt ended under them. |
 | The lesson waits while the adult check or the go-back card is open | SAF-RAY-001; FR-LRN-024 | The adult's time at the check is not the child's pause, so no attempt ends and no idle clock runs meanwhile. The card has a "Decide later" that leaves the suggestion pending (FR-LRN-034). |
 | After the pause, a drawing with a part missing is kept and the child is shown what to finish | FR-LRN-024 (**goes against it**); SAF-MOU-001; FR-REC-003; NFR-UX-016 | The SRS ends the attempt at the first pause. The app first gives a hint: the missing part glows, the drawing stays, and the pause starts again. If the child finishes it, the attempt passes. An attempt gives at most two hints, and the second only if the child drew something after the first; then it ends as one not-passed attempt. This is the prototype's S8, which the peer tester followed without help. A drawing with nothing missing (too messy, too small, stretched) gets no hint, because drawing more cannot fix it. |
-| The pause that ends an attempt is set by the adult: 3 to 7 s, default 5 | FR-LRN-024; BR-008 | The SRS leaves the range "TBD". It was 5 to 15 s at first; tried on a tablet, ten seconds of waiting was far too long, so it was halved. |
+| The pause that ends an attempt is set by the adult: 3 to 7 s, default 5 | FR-LRN-024; BR-008 | The SRS leaves the range "TBD". It was 5 to 15 s at first; tried on a tablet, ten seconds of waiting was far too long, so it was halved. Tried again at 5 to 15 s on Nov. 25, it was still too slow, so it is back to 3 to 7 s. The range still needs to be confirmed. |
 | The lesson idle ranges are 30 to 60 s and 90 to 180 s | SAF-RAY-009; BR-008 | Also "TBD" in the SRS. The three ranges do not overlap, so the rule that each is shorter than the next can never be broken. |
-| A go-back suggestion waits behind a quiet Grown-ups button | FR-LRN-019, FR-LRN-034; UC-005; SAF-RAY-001; NFR-UX-001 | The SRS has the suggestion shown "without blocking practice" and answered only through the adult check. The prototype covers the lesson with a card and has the helper say "Let's get a grown-up!"; neither is in the SRS, and nothing flashes while the child draws. |
+| A go-back suggestion waits behind a quiet Grown-ups button | FR-LRN-019, FR-LRN-034; UC-005; SAF-RAY-001; NFR-UX-001 | The SRS has the suggestion shown "without blocking practice" and answered only through the adult check. The card has one button for each earlier drawing stage, from `stages.earlier`. The prototype covers the lesson with a card and has the helper say "Let's get a grown-up!"; neither is in the SRS, and nothing flashes while the child draws. |
 | A finished attempt stays on screen with its feedback: 5 s if it did not pass, 2.5 s if it passed or the child had already been given a hint | FR-LRN-014; NFR-UX-016; SAF-MOU-001 | The SRS does not say what happens on screen when an attempt ends. Without a pause the drawing would vanish and the feedback would refer to nothing. |
 | Feedback is a fixed list in one file, effort first, never "wrong" | BR-007; FR-LRN-014, FR-LRN-022; NFR-UX-004, NFR-UX-016 | Every message describes the drawing, not the child. |
 | A missing part is shown by a glow where it should be, not drawn in | SAF-MOU-001; NFR-UX-004 | The child is shown where, and still has to draw it. |
@@ -5930,8 +6774,8 @@ The code follows one rule: **a class only for something that changes over time a
 | With no guide, the drawing is laid over the figure by a fit that ignores stray marks | SRS Section 9.2 (stage I); FR-LRN-013 | The SRS lays it over by its bounding box. One stray dot, or a line that runs past a corner, stretches that box and fails a good drawing. The SRS's fit is still tried, and is used whenever it scores best. **Goes beyond the SRS wording.** |
 | With no guide, a drawing must be at least 40% of the figure's size | SRS Section 9.2 says size does "not affect the result"; FR-LRN-011 | Once any size is scaled up to the figure, a speck passes as a square. The team decided, after trying it on a tablet, that position and size should not matter only down to a minimum. **Contradicts the SRS sentence; the team is asked to change it** (see [Reference C](#srs)). |
 | Two more things can be said about a drawing made with no guide: "too small" and "stretched" | BR-007; FR-LRN-014; NFR-UX-004 | The SRS lets the team define the drawing problems in advance. A rectangle drawn for a square used to be shown a glow where a square's sides would be, right beside lines the child had drawn. It is now told "Try making it as tall as it is wide". The MIS lists three kinds of drawing problem; these two need adding to it. |
-| A small picture of the shape stays up at the dots and with no guide | FR-LRN-006, FR-LRN-027 | The SRS forbids a tracing outline at both steps and endpoint guides at the last. The picture is neither, and sits beside the drawing area, but a strict reading could object. The peer tester found the last step clearer than the dots because of the picture, so it is now at the dots too. The team should confirm it with the specialists. |
-| At the dots, a green dot marks the start and a moving arrow shows which way to go | FR-LRN-005, FR-LRN-027; NFR-UX-001 | The peer tester expected a five-year-old to join two dots with a straight line. A small arrow now travels slowly from the start dot to the next dot, rests, and sets off again; after eight seconds with nothing drawn it carries on round the whole shape, dot to dot. It is a moving arrow, not a line that grows, so it shows the way without drawing the shape for the child (SAF-MOU-001). It stops as soon as the child draws, so nothing moves while they draw. The SRS shows only the endpoints at this step; whether an arrow is a guide is for the team to decide. |
+| A small picture of the shape stays up at every stage | FR-LRN-006, FR-LRN-027 | The SRS forbids a tracing outline at the dots and with no guide, and endpoint guides at the last. The picture is neither, and sits beside the drawing area, but a strict reading could object. The peer tester found the last step clearer than the dots because of the picture. It is shown at every stage so the child can always look back at the shape and the screen keeps the same layout from stage to stage. The team should confirm it with the specialists. |
+| At the dots, a green dot marks the start and a moving arrow shows which way to go | FR-LRN-005, FR-LRN-027; NFR-UX-001 | The peer tester expected a five-year-old to join two dots with a straight line. A small arrow now travels slowly from the start dot to the next dot and rests, then from that dot to the next, and so on round the shape, one side per trip. On Nov. 25 the team changed it from repeating the first side, so the child sees the whole way round without waiting. It is a moving arrow, not a line that grows, so it shows the way without drawing the shape for the child (SAF-MOU-001). It stops as soon as the child draws, so nothing moves while they draw. The SRS shows only the endpoints at this step; whether an arrow is a guide is for the team to decide. |
 
 ### What the adult sees
 
@@ -5949,7 +6793,7 @@ The code follows one rule: **a class only for something that changes over time a
 | The helper's lines are spoken, with a chime when a step is done | NFR-UX-010; NFR-UX-002 | A child who cannot read gets nothing from a speech bubble, and the peer session was run with the lines read aloud. The voice is the browser's own for now, and each child has an on/off switch. |
 | A demo panel shows the result and the counters | BR-006; FR-LRN-022 | It lets the teaching team see the rules working. The SRS does not want a result shown to the child, so the panel is labelled for adults and must be hidden before real use. |
 | Screen layouts follow the lo-fi prototype; colours follow the A-Sense presentation; the style is one rounded font, thin line icons and soft-edged white cards | NFR-UX-001, NFR-UX-002, NFR-UX-004 | The prototype was tried with a parent and child, so its layout is the best evidence the team has. It is black and white on purpose; the colours come from the slides. The team wanted the calm, plain feel of a note-taking app, which also suits the SRS's call for uncluttered child screens. On an iPad or a Mac the font is the system's rounded face; elsewhere Nunito, an open rounded font, is loaded in its place. |
-| Progress through the lesson is a trail of the child's animal paw prints, walking across the screen | NFR-UX-002; NFR-UX-001; G.1 | Pictures, not text, and nothing for the child to press. The peer tester saw the prototype's footprints filling in but did not read them as progress, and asked for prints that walk along a path and move when a step is done. The step just reached grows for a moment, while input is paused, so nothing moves while the child draws. |
+| Progress through the lesson is a trail of the child's animal paw prints, walking across the screen | NFR-UX-002; NFR-UX-001; G.1 | Pictures, not text, and nothing for the child to press. The peer tester saw the prototype's footprints filling in but did not read them as progress, and asked for prints that walk along a path and move when a step is done. There is one pair of prints for each drawing step, three in all: the trail is grey while the demonstration plays, and the first pair fills in when practice starts. The step just reached grows for a moment, while input is paused, so nothing moves while the child draws. |
 
 <a id="peer-session"></a>
 ### After the paper-prototype session with another group
@@ -5960,7 +6804,7 @@ The team ran the lo-fi prototype with a member of another group, who played a pa
 | --- | --- |
 | The tester started drawing during the demonstration ("I guess I wasn't supposed to draw yet"). | Drawing during the demonstration does nothing. Practice now starts by itself with "Your turn!" and a chime, with no button. |
 | "Great try! Finish where it's glowing" was followed without help. | The app now works this way: the drawing stays, the gap glows, and finishing it passes. Before, the drawing was cleared and the child started again. |
-| At the dots, a five-year-old might draw a straight line from one dot to the next. An arrow that moves a little way in a curve would show the direction, and a longer one after a while with no input. | A green start dot and a small arrow that travels slowly from it to the next dot; after eight seconds with nothing drawn it goes on round the whole shape. |
+| At the dots, a five-year-old might draw a straight line from one dot to the next. An arrow that moves a little way in a curve would show the direction, and a longer one after a while with no input. | A green start dot and a small arrow that travels slowly from it to the next dot, rests, then on to the next, one side per trip, round the shape. |
 | The last step was clearer than the dots, because of the picture in the corner. A picture at the dots would help too. | The picture of the shape is shown at the dots as well. |
 | More dots for the circle would show where a wrong shape misses. | Already the case: the circle has four dots, where the prototype had two. |
 | The footprints were noticed but not read as progress. Prints pointing along a path, moving when a step is done, with the screen paused and a sound, would draw the eye. | The trail now walks across the screen, and the step just reached grows for a moment while input is paused and a chime plays. The drawing that passed also grows slightly. |
@@ -6001,7 +6845,7 @@ The screens follow the lo-fi prototype's layout. Where the prototype and the SRS
 | A practice sticker ends the lesson (S11). | No reward is specified. | Kept, since the peer session. See the first table. |
 | A weekly "practice story" with a sticker for each day practised (S5). | The progress summary is specified separately, for the final phase; the POC plan has none. | Practice history only: every lesson and attempt. |
 | Three settings, plus the helper's voice. | Nine adult-set values (BR-008), and an audio setting (NFR-UX-010). | The prototype's three and the voice switch up front, the other values under "More settings". |
-| A small picture of the shape stays up at "On my own" (S10). | No outline at the endpoint stage (FR-LRN-027), no outline or endpoint guides at the independent stage (FR-LRN-006). | Kept, and shown at the dots too, to be confirmed with the specialists. |
+| A small picture of the shape stays up at "On my own" (S10). | No outline at the endpoint stage (FR-LRN-027), no outline or endpoint guides at the independent stage (FR-LRN-006). | Kept, and shown at every stage, to be confirmed with the specialists. |
 | The demonstration moves on by itself (S6). | The child "continues after viewing the example" (Section 9.2); UC-003 has Squigglr move on. | By itself, after one play. |
 
 ### What the SRS requires that the POC does not have yet
@@ -6016,7 +6860,7 @@ Building the rules turned up ten places where the documents are silent or do not
 2. **"A square with one side missing scores at most 75" is not true under the SRS's own definition.** It scores about 79, because the two ends of the missing side lie within the tolerance of the neighbouring sides and count as drawn. It is still incomplete and cannot pass. The sentence in SRS Section 9.2 should be reworded.
 3. **The circle has no endpoints, so its endpoints-only stage would show nothing.** The POC uses the four points where the quarter arcs meet.
 4. **The three idle ranges are "TBD".** Proposed: 3 to 7, 30 to 60 and 90 to 180 seconds.
-5. **"Valid" has no concrete definition.** Here: at least one stroke, every coordinate a number, and at least a tolerance's length drawn, so that a tap or a brush of the palm is not counted as a failed attempt.
+5. **"Valid" has no concrete definition.** Here: at least one stroke, every coordinate a number, and at least `MIN_DRAWN` (5% of the shape's diagonal, about 35 units for the square) of line drawn in total, so that a tap or a brush of the palm is not counted as a failed attempt. The value is the team's own choice.
 6. **When "drawn off the figure" is observed is not defined.** Here: when the on-figure share is below the pass mark.
 7. **UC-003 and the MIS disagree on a later starting stage.** UC-003 shows the demonstration and then moves to the starting stage; the MIS has `beginPractice` go from D to T. The POC follows UC-003.
 8. **What happens on screen when an attempt ends is not specified.** The POC keeps the drawing and its feedback up for 5 seconds after an attempt that did not pass and 2.5 seconds after a pass, during which input is off and the idle clocks do not run.
@@ -6047,6 +6891,7 @@ src/
 | [`lib/attempt.ts`](#f-attempt) | M06 Attempt | One attempt: strokes, evaluation at each lift, when it ends. |
 | [`lib/improvement.ts`](#f-improvement) | M09 Improvement Measure | The "improving" rule. |
 | [`lib/lessonControl.ts`](#f-control) | M04 Lesson Control | The lesson's state machine. |
+| [`lib/stages.ts`](#f-stages) | part of M04 Lesson Control | The stages in order, their names, next and earlier. |
 | [`lib/feedback.ts`](#f-feedback) | M08 Feedback | The wording and look of every message. |
 | [`lib/audio.ts`](#f-audio) | M03 Audio Output | The chime, the closing tune and the helper's spoken lines. |
 | [`lib/settings.ts`](#f-settings) | M16 Learner Settings | Ranges, defaults, checks, load and save. |
@@ -6214,7 +7059,7 @@ Each step ends in something that can be checked. Steps 2 to 4 need no browser an
 
 1. **Set up the project.** In `src/`, add the [configuration files](#f-config) and `src/.gitignore`, then run `npm install`. Check: `npm run typecheck` runs.
 2. **Types, geometry, scoring, catalogue.** Add [`types.ts`](#f-types), [`geometry.ts`](#f-geometry), [`evaluation.ts`](#f-evaluation), [`catalogue.ts`](#f-catalogue), [`testHelpers.ts`](#f-test-helpers) and [`evaluation.test.ts`](#f-test-eval). Check: the scoring tests pass.
-3. **Lesson rules.** Add [`attempt.ts`](#f-attempt), [`improvement.ts`](#f-improvement), [`lessonControl.ts`](#f-control), [`feedback.ts`](#f-feedback) and [`rules.test.ts`](#f-test-rules). Check: all 65 tests pass.
+3. **Lesson rules.** Add [`attempt.ts`](#f-attempt), [`improvement.ts`](#f-improvement), [`stages.ts`](#f-stages), [`lessonControl.ts`](#f-control), [`feedback.ts`](#f-feedback) and [`rules.test.ts`](#f-test-rules). Check: all the rule tests pass.
 4. **Data.** Add [`storage.ts`](#f-storage), [`settings.ts`](#f-settings), [`profiles.ts`](#f-profiles), [`records.ts`](#f-records). (Steps 3 and 4 share `records.ts` for its `RecordStore` type.)
 5. **Frame and adult screens.** Add the [layout](#f-layout), [screen frame](#f-screen), [avatar](#f-avatar), [icons](#f-icons), [lesson icon](#f-lessonicon), [adult check](#f-adultcheck), [pass mark examples](#f-examples) and [neatness pop-up](#f-neatness), then [who's practising](#f-page-who), [pick a lesson](#f-page-pick), [lesson ready](#f-page-ready) and [grown-ups](#f-page-grownups). Check: add two children, give them different settings, start a lesson for each, and each child's values are still there on the Lesson ready screen.
 6. **The lesson.** Add [`DrawingCanvas.tsx`](#f-canvas) and the [lesson page](#f-page-lesson). Check: the square lesson can be completed with a mouse.

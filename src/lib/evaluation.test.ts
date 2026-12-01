@@ -174,7 +174,14 @@ describe("evaluate: square", () => {
 describe("what an attempt notes about the drawing (FR-REC-003)", () => {
   const sides = catalogue.lesson("square").figure.parts.map(strokeOf);
   const attemptAt = (stage: DrawingStage) =>
-    new Attempt("square", stage, catalogue.lesson("square").figure, catalogue.problems("square", stage), 80, 5, evaluate);
+    new Attempt({
+      stage: stage,
+      figure: catalogue.lesson("square").figure,
+      allowed: catalogue.problems("square", stage),
+      stagePass: 80,
+      attemptIdle: 5,
+      evaluate: evaluate,
+    });
 
   it("with no guide, a square drawn one side at a time is not noted as off the shape along the way", () => {
     const attempt = attemptAt("I");

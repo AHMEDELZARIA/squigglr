@@ -12,13 +12,14 @@ import * as audio from "@/lib/audio";
 import * as catalogue from "@/lib/catalogue";
 import { tolerance } from "@/lib/evaluation";
 import { problemFeedback, feedback, stageLine } from "@/lib/feedback";
-import { apply, applyAll, distance, inverse, length, toPath } from "@/lib/geometry";
-import { DEMO_MS, FULL_ARROW_MS, MAX_HINTS, SHOW_NOT_PASSED_MS, SHOW_PASSED_MS, TICK_MS } from "@/lib/constants";
+import { apply, applyAll, distance, inverse, toPath } from "@/lib/geometry";
+import { DEMO_MS, MAX_HINTS, SHOW_NOT_PASSED_MS, SHOW_PASSED_MS, TICK_MS } from "@/lib/constants";
 import { LessonControl } from "@/lib/lessonControl";
 import * as profiles from "@/lib/profiles";
 import { records } from "@/lib/records";
 import * as settings from "@/lib/settings";
-import type { DrawingProblem, DrawingStage, Figure, Fit, Guide, Path, Point, Report, Stage, Stroke } from "@/lib/types";
+import * as stages from "@/lib/stages";
+import type { DrawingProblem, DrawingProblemKind, DrawingStage, Evaluation, Figure, Fit, Guide, Path, Point, Report, Stage, Stroke } from "@/lib/types";
 
 /** The part of the web address that names the lesson, e.g. "square" in /lesson/square. */
 // A `type`, not an `interface`: Next.js needs this form for useParams.
@@ -32,13 +33,11 @@ type RouteParams = {
 // twice a second. All the rules live in lib/lessonControl.ts; nothing here
 // decides a pass.
 
-const ORDER: Stage[] = ["D", "T", "E", "I"];
-const STEP_LABELS = ["Watch", "Full outline", "Endpoints only", "On my own"];
-const STEP: Record<DrawingStage, { number: number; name: string }> = {
-  T: { number: 1, name: "Full outline" },
-  E: { number: 2, name: "Endpoints only" },
-  I: { number: 3, name: "On my own" },
-};
+/**
+ * The names on the progress trail: one pair of prints for each drawing stage,
+ * in order. The demonstration has none, so the trail is all grey while it plays.
+ */
+const STEP_LABELS: string[] = stages.DRAWING_STAGES.map((stage) => stages.info(stage).name);
 const NO_GUIDE: Guide = { outline: [], endpoints: [] };
 const NO_FIT: Fit = { scale: 1, dx: 0, dy: 0 };
 
@@ -66,11 +65,12 @@ function undrawn(part: Path, drawn: Path[], tol: number): Path[] {
 export default function LessonPage() {
   const { id } = useParams<RouteParams>();
   const router = useRouter();
-  const { ask, dialog } = useAdultCheck();
+  const adultCheckDialog = useAdultCheck();
   const control = useRef<LessonControl | null>(null);
   const lastInput = useRef<number | null>(null);
   const strokesRef = useRef<Stroke[]>([]);
   const [, refresh] = useReducer((n: number) => n + 1, 0);
+  /** The picture of the child who is practising. */
   const [avatar, setAvatar] = useState("");
   const [strokes, setStrokesState] = useState<Stroke[]>([]);
   const [report, setReport] = useState<Report | null>(null);
@@ -88,7 +88,6 @@ export default function LessonPage() {
   const hinted = useRef(false);
   /** When the current stage came up, for the demonstration and the arrow. */
   const stageSince = useRef(Date.now());
-  const [arrowFull, setArrowFull] = useState(false);
   const [celebrate, setCelebrate] = useState(false);
 
   const setStrokes = (next: Stroke[]) => {
@@ -99,13 +98,18 @@ export default function LessonPage() {
   // Start the lesson for the active child, with the child's settings as they are now.
   useEffect(() => {
     const learner = profiles.active();
-    if (!learner || !catalogue.LESSONS.some((l) => l.id === id)) {
+    if (learner === null || !catalogue.LESSONS.some((l) => l.id === id)) {
       router.replace("/");
       return;
     }
-    const start = new URLSearchParams(window.location.search).get("start");
-    const c = new LessonControl({ records });
-    c.select(learner.id, id, start === "E" || start === "I" ? start : "T", settings.load(learner.id));
+    // The starting stage comes from the web address, for example /lesson/square?start=E.
+    const asked = new URLSearchParams(window.location.search).get("start");
+    let start: DrawingStage = "T";
+    if (asked === "E" || asked === "I") {
+      start = asked;
+    }
+    const c = new LessonControl({ records: records });
+    c.select(learner.id, id, start, settings.load(learner.id));
     control.current = c;
     stageSince.current = Date.now();
     audio.setEnabled(settings.audio(learner.id));
@@ -124,7 +128,9 @@ export default function LessonPage() {
    * (With a guide the two are the same place.)
    */
   const highlight = useCallback((problems: DrawingProblem[], fit: Fit) => {
-    const figure: Figure = catalogue.lesson(control.current!.lessonId).figure;
+    const c = control.current;
+    if (c === null) return;
+    const figure: Figure = catalogue.lesson(c.lessonId).figure;
     const back = inverse(fit);
     const drawn = applyAll(fit, strokesRef.current.map(toPath));
     setGlow(
@@ -145,14 +151,14 @@ export default function LessonPage() {
     (r: Report, stageOfAttempt: Stage) => {
       if (r.feedback.length === 0) return;
       setReport(r);
-      const c = control.current!;
-      if (r.feedback[0] === "checkIn") return;
+      const c = control.current;
+      if (c === null || r.feedback[0] === "checkIn") return;
 
       if (r.feedback[0] === "fillIn") {
         // A hint: the drawing stays and the child can go on drawing. What is
         // missing glows until they finish it or the attempt ends.
         hinted.current = true;
-        highlight(r.problems, c.attempt?.last?.fit ?? NO_FIT);
+        highlight(r.problems, fitOf(currentEvaluation(c)));
         return;
       }
 
@@ -163,7 +169,7 @@ export default function LessonPage() {
         setMarks([]);
         audio.chime();
       } else {
-        highlight(r.problems, c.lastFinal?.fit ?? NO_FIT);
+        highlight(r.problems, fitOf(lastEvaluation(c)));
       }
       if (r.feedback.includes("lessonComplete") || r.feedback.includes("lessonEnded")) audio.tune();
       // A child who has already been shown the glow does not need it held up as long again.
@@ -179,7 +185,6 @@ export default function LessonPage() {
         setShowing(false);
         setShownStage(null);
         setCelebrate(false);
-        setArrowFull(false);
         setReport((current) => (current === r ? null : current));
         lastInput.current = Date.now(); // the idle clocks start again once the child can draw
         stageSince.current = Date.now();
@@ -203,10 +208,6 @@ export default function LessonPage() {
         refresh();
         return;
       }
-      // With only the dots to go by and nothing drawn for a while, the arrow goes all the way round.
-      if (running && stage === "E" && strokesRef.current.length === 0) {
-        setArrowFull(Date.now() - Math.max(lastInput.current ?? 0, stageSince.current) >= FULL_ARROW_MS);
-      }
       show(c.tick(lastInput.current), stage);
       refresh();
     }, TICK_MS);
@@ -227,11 +228,20 @@ export default function LessonPage() {
   if (!c) return null;
   const lesson = catalogue.lesson(c.lessonId);
   const running = c.status === "active" || c.status === "suggested";
-  const live = c.attempt?.last ?? (showing ? c.lastFinal : null);
+  // The evaluation the demo panel shows: the attempt in progress, or the one just finished while it is on screen.
+  let live = currentEvaluation(c);
+  if (live === null && showing) {
+    live = lastEvaluation(c);
+  }
   const suggested = c.status === "suggested";
   // The guide on screen: the current stage's, or, while a finished attempt is
   // still showing, the one that attempt was drawn over.
-  const guideStage = shownStage ?? (running ? c.stage : "D");
+  let guideStage: Stage = "D";
+  if (shownStage !== null) {
+    guideStage = shownStage;
+  } else if (running) {
+    guideStage = c.stage;
+  }
   const guide = guideStage === "D" ? NO_GUIDE : catalogue.guide(c.lessonId, guideStage);
 
   // What the helper says: the latest feedback, or else the line for this stage.
@@ -242,24 +252,30 @@ export default function LessonPage() {
       : stageLine(c.stage);
   line.current = bubble;
   // Under the bubble: what was seen in the drawing. Not after a hint, where the bubble already says it.
-  const hints =
-    report && running && report.feedback[0] !== "fillIn" ? [...new Set(report.problems.map((d) => d.kind))] : [];
+  const hints: DrawingProblemKind[] = [];
+  if (report !== null && running && report.feedback[0] !== "fillIn") {
+    for (const problem of report.problems) {
+      if (!hints.includes(problem.kind)) {
+        hints.push(problem.kind); // each kind once
+      }
+    }
+  }
   // With a guide: a green dot where the drawing starts, as in the demonstration.
   const drawing = running && !showing && c.stage !== "D";
   const startDot = drawing && (c.stage === "T" || c.stage === "E") ? lesson.figure.parts[0][0] : undefined;
-  // With only the dots to go by, an arrow travels from the start dot to the next dot, to show which
-  // way to go. If nothing is drawn for a while, it goes on round the whole shape, dot to dot.
-  const outline = lesson.figure.parts.flat();
+  // With only the dots to go by, an arrow travels from the start dot to the next dot, rests, then
+  // goes from that dot to the next, and so on round the shape, to show which way to go.
   const arrowOn = drawing && c.stage === "E" && strokes.length === 0;
 
   const onStroke = (stroke: Stroke) => {
     if (!running || c.stage === "D") return;
     const stage = c.stage;
-    setStrokes([...strokesRef.current, stroke]);
+    setStrokes(strokesRef.current.concat([stroke]));
     const r = c.addStroke(stroke);
     // After a hint, the glow follows the drawing: what has been filled in stops glowing.
-    if (r.feedback.length === 0 && hinted.current && c.attempt?.last) {
-      highlight(c.attempt.missing(), c.attempt.last.fit);
+    const now = currentEvaluation(c);
+    if (r.feedback.length === 0 && hinted.current && c.attempt !== null && now !== null) {
+      highlight(c.attempt.missing(), now.fit);
     }
     show(r, stage);
     refresh();
@@ -270,21 +286,23 @@ export default function LessonPage() {
    * at the check is not the child's pause, so no attempt ends and no idle
    * clock runs.
    */
-  const adultCheck = async () => {
+  const adultCheck = async (): Promise<boolean> => {
     paused.current = true;
-    const passed = await ask();
+    const passed = await adultCheckDialog.ask();
     paused.current = false;
     lastInput.current = Date.now();
     return passed;
   };
 
+  /** Opens the go-back card, after the adult check. The lesson waits while it is open. */
   const openCard = async () => {
-    if (!(await adultCheck())) return; // only an adult can answer (SAF-RAY-001)
+    const passed = await adultCheck();
+    if (!passed) return; // only an adult can answer (SAF-RAY-001)
     paused.current = true;
     setCard(true);
   };
 
-  const answer = (accept: boolean, stage?: DrawingStage) => {
+  const answer = (accept: boolean, stage: DrawingStage | null) => {
     c.answerSuggestion(accept, stage);
     if (accept) setStrokes([]);
     setReport(null);
@@ -294,8 +312,10 @@ export default function LessonPage() {
     refresh();
   };
 
+  /** Leaves the lesson for another screen, after the adult check. */
   const leave = async (to: string) => {
-    if (await adultCheck()) router.push(to);
+    const passed = await adultCheck();
+    if (passed) router.push(to);
   };
 
   const childButton =
@@ -304,35 +324,33 @@ export default function LessonPage() {
   return (
     <>
       <Frame brand={false} className="!p-4 sm:!p-5">
-        <div className="flex items-start justify-between">
-          <div>
-            <Footprints
-              reached={c.ending === "completed" ? 3 : ORDER.indexOf(c.stage)}
-              labels={STEP_LABELS}
-              avatar={avatar}
-            />
-            {/* Without the outline, a small picture reminds the child what to draw. */}
-            {running && (c.stage === "E" || c.stage === "I") && (
-              <div className="mt-3 flex h-20 w-20 items-center justify-center rounded-2xl border-2 border-edge bg-white">
-                <LessonIcon figure={lesson.figure} className="h-14 w-14" />
+        {/* The progress trail, with a small picture beside it at every stage that reminds the child
+            what to draw. The row keeps its height when the picture is gone, so nothing moves. */}
+        <div className="flex min-h-16 items-center justify-between gap-6">
+          <div className="flex items-center gap-6">
+            <Footprints reached={reachedStep(c)} labels={STEP_LABELS} avatar={avatar} />
+            {running && (
+              <div className="flex h-16 w-16 items-center justify-center rounded-2xl border-2 border-edge bg-white">
+                <LessonIcon figure={lesson.figure} className="h-11 w-11" />
               </div>
             )}
           </div>
-          {avatar && <Avatar avatar={avatar} />}
+          {avatar !== "" && <Avatar avatar={avatar} />}
         </div>
 
         {/* The drawing area: as big as the screen allows while staying square. Its width is the
-            smallest of the full width and the screen height minus about 14rem, which is the room
-            the progress trail above and the helper below need. dvh is the visible height, so the
-            browser's own toolbar on a tablet is not counted. Never smaller than 22rem. */}
-        <div className="relative mx-auto -mt-4 w-full max-w-[min(100%,max(22rem,calc(100dvh-14rem)))]">
+            smallest of the full width and the screen height minus about 16rem, which is the room
+            the progress trail above and the helper below need. dvh is the visible height,
+            so the browser's own toolbar on a tablet is not counted. Never smaller than 22rem. The
+            area starts below the trail, so it never covers the footsteps. */}
+        <div className="relative mx-auto mt-3 w-full max-w-[min(100%,max(22rem,calc(100dvh-16rem)))]">
           <div className={`relative min-w-0 flex-1 ${celebrate ? "pop-gently" : ""}`}>
             <DrawingCanvas
               guide={guide}
               startDot={startDot}
               arrow={
                 arrowOn
-                  ? { path: outline, reach: arrowFull ? length(outline) : length(lesson.figure.parts[0]) }
+                  ? { legs: lesson.figure.parts }
                   : undefined
               }
               strokes={strokes}
@@ -352,7 +370,7 @@ export default function LessonPage() {
               }}
               onInput={(t) => {
                 lastInput.current = t;
-                if (report?.feedback[0] === "checkIn") setReport(null);
+                if (report !== null && report.feedback[0] === "checkIn") setReport(null);
               }}
             />
 
@@ -404,65 +422,19 @@ export default function LessonPage() {
 
       {/* The go-back suggestion (UC-005). It waits behind the Grown-ups button, which appears when a
           suggestion is pending, and never blocks practice. Nothing is said to the child about it. */}
-      {card && suggested && c.stage !== "D" && c.stage !== "T" && (
-        <div
-          className="fixed inset-0 z-40 flex items-center justify-center bg-ink/40 p-4"
-          role="dialog"
-          aria-label="Go back a step?"
-        >
-          <div className="w-full max-w-2xl rounded-3xl border border-edge shadow-card bg-white p-6 sm:p-8">
-            <p className="flex items-center gap-2 text-xl font-bold">
-              <LockIcon className="h-6 w-6" />
-              Grown-ups
-            </p>
-            <p className="mt-3 text-2xl">
-              {avatar} has tried step {STEP[c.stage].number}, &ldquo;{STEP[c.stage].name}&rdquo;, {c.streak} times in a
-              row.
-            </p>
-            <div className="mt-4 flex flex-wrap items-center gap-4">
-              <StepTile figure={lesson.figure} stage={c.stage} caption="Now" />
-              <span className="text-4xl" aria-hidden="true">
-                →
-              </span>
-              <StepTile figure={lesson.figure} stage="T" caption="Back to" strong />
-              {c.stage === "I" && <StepTile figure={lesson.figure} stage="E" caption="Or back to" strong />}
-            </div>
-            <p className="mt-5 text-2xl">Go back to an earlier step?</p>
-            <div className="mt-3 flex flex-wrap gap-3">
-              <button
-                onClick={() => answer(true, "T")}
-                className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
-              >
-                Yes, go back to step 1
-              </button>
-              {c.stage === "I" && (
-                <button
-                  onClick={() => answer(true, "E")}
-                  className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
-                >
-                  Yes, go back to step 2
-                </button>
-              )}
-              <button
-                onClick={() => answer(false)}
-                className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
-              >
-                No, keep trying step {STEP[c.stage].number}
-              </button>
-            </div>
-            <p className="mt-4 text-muted">Either way, {avatar} carries on alone once you hand the tablet back.</p>
-            <button
-              onClick={() => {
-                setCard(false);
-                paused.current = false;
-                lastInput.current = Date.now();
-              }}
-              className="mt-3 font-bold text-brand underline"
-            >
-              Decide later
-            </button>
-          </div>
-        </div>
+      {card && suggested && c.stage !== "D" && (
+        <GoBackCard
+          figure={lesson.figure}
+          stage={c.stage}
+          streak={c.streak}
+          avatar={avatar}
+          onAnswer={answer}
+          onLater={() => {
+            setCard(false);
+            paused.current = false;
+            lastInput.current = Date.now();
+          }}
+        />
       )}
 
       {/* For the demonstration to the teaching team, not for the child. */}
@@ -479,7 +451,7 @@ export default function LessonPage() {
             <Item label="Result so far" value={live ? Math.round(live.result) : "none"} />
             <Item label="Figure drawn" value={live ? `${Math.round(live.drawn * 100)}%` : "none"} />
             <Item label="Drawing on figure" value={live ? `${Math.round(live.onFigure * 100)}%` : "none"} />
-            <Item label="Class" value={live?.class ?? "none"} />
+            <Item label="Class" value={live !== null ? live.class : "none"} />
             <Item label="Failed at this stage" value={`${c.failed} of ${c.settings.attemptLimit}`} />
             <Item label="Attempts at this stage" value={`${c.evaluable} of ${c.settings.attemptLimitMax}`} />
             <Item label="Failed in a row" value={`${c.streak} (suggest at ${c.settings.failStreak})`} />
@@ -488,14 +460,14 @@ export default function LessonPage() {
               value={c.extended ? `${c.sinceExtension} of ${c.settings.attemptExtension} used` : "not given"}
             />
             <Item label="Attempt ends after" value={`${c.settings.attemptIdle} s with no drawing`} />
-            <Item label="Hints this attempt" value={`${c.attempt?.hints ?? 0} of ${MAX_HINTS}`} />
+            <Item label="Hints this attempt" value={`${c.attempt !== null ? c.attempt.hints : 0} of ${MAX_HINTS}`} />
             {c.unsaved > 0 && (
               <Item label="Records not saved" value={`${c.unsaved} (this browser's storage is full)`} />
             )}
           </dl>
         )}
       </div>
-      {dialog}
+      {adultCheckDialog.dialog}
     </>
   );
 }
@@ -519,12 +491,12 @@ function StepTile({
         className={`relative h-28 w-28 rounded-2xl bg-white ${strong ? "border-4 border-brand" : "border-2 border-edge"}`}
       >
         <span className="absolute top-1.5 left-1.5 flex h-7 w-7 items-center justify-center rounded-full border-2 border-edge bg-white text-sm font-bold">
-          {STEP[stage].number}
+          {stages.info(stage).number}
         </span>
         <StageGuide figure={figure} stage={stage} className="h-full w-full p-3" />
       </div>
       <p className="mt-1 text-muted">
-        {caption}: {STEP[stage].name}
+        {caption}: {stages.info(stage).name}
       </p>
     </div>
   );
@@ -540,6 +512,113 @@ function Item({ label, value }: ItemProps) {
     <div>
       <dt className="text-xs font-bold tracking-wide text-muted uppercase">{label}</dt>
       <dd className="font-bold">{value}</dd>
+    </div>
+  );
+}
+
+/** The evaluation of the attempt in progress, or null if nothing has been drawn in it. */
+function currentEvaluation(c: LessonControl): Evaluation | null {
+  if (c.attempt === null) {
+    return null;
+  }
+  return c.attempt.last;
+}
+
+/** The evaluation of the attempt that ended last, or null. */
+function lastEvaluation(c: LessonControl): Evaluation | null {
+  if (c.lastAttempt === null) {
+    return null;
+  }
+  return c.lastAttempt.last;
+}
+
+/** How the drawing was laid over the figure, or no change at all if there is no evaluation. */
+function fitOf(evaluation: Evaluation | null): Fit {
+  if (evaluation === null) {
+    return NO_FIT;
+  }
+  return evaluation.fit;
+}
+
+/**
+ * The step reached on the progress trail: -1 during the demonstration (no
+ * prints yet), 0 at the first drawing stage, and the last step once the
+ * lesson is complete.
+ */
+function reachedStep(c: LessonControl): number {
+  if (c.ending === "completed") {
+    return stages.DRAWING_STAGES.length - 1;
+  }
+  if (c.stage === "D") {
+    return -1;
+  }
+  return stages.DRAWING_STAGES.indexOf(c.stage);
+}
+
+interface GoBackCardProps {
+  figure: Figure;
+  /** The stage the child is stuck at. */
+  stage: DrawingStage;
+  /** How many attempts in a row did not pass. */
+  streak: number;
+  /** The picture of the child who is practising. */
+  avatar: string;
+  /** The adult's answer: accept with the stage to go back to, or decline with null. */
+  onAnswer: (accept: boolean, stage: DrawingStage | null) => void;
+  onLater: () => void;
+}
+
+/**
+ * The go-back suggestion (UC-005). It waits behind the Grown-ups button,
+ * which appears when a suggestion is pending, and never blocks practice.
+ * Nothing is said to the child about it. There is one button for each
+ * earlier drawing stage, so a new stage would need no change here.
+ */
+function GoBackCard({ figure, stage, streak, avatar, onAnswer, onLater }: GoBackCardProps) {
+  const now = stages.info(stage);
+  const choices = stages.earlier(stage);
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/40 p-4" role="dialog" aria-label="Go back a step?">
+      <div className="w-full max-w-2xl rounded-3xl border border-edge shadow-card bg-white p-6 sm:p-8">
+        <p className="flex items-center gap-2 text-xl font-bold">
+          <LockIcon className="h-6 w-6" />
+          Grown-ups
+        </p>
+        <p className="mt-3 text-2xl">
+          {avatar} has tried step {now.number}, &ldquo;{now.name}&rdquo;, {streak} times in a row.
+        </p>
+        <div className="mt-4 flex flex-wrap items-center gap-4">
+          <StepTile figure={figure} stage={stage} caption="Now" />
+          <span className="text-4xl" aria-hidden="true">
+            →
+          </span>
+          {choices.map((earlier) => (
+            <StepTile key={earlier} figure={figure} stage={earlier} caption="Back to" strong />
+          ))}
+        </div>
+        <p className="mt-5 text-2xl">Go back to an earlier step?</p>
+        <div className="mt-3 flex flex-wrap gap-3">
+          {choices.map((earlier) => (
+            <button
+              key={earlier}
+              onClick={() => onAnswer(true, earlier)}
+              className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
+            >
+              Yes, go back to step {stages.info(earlier).number}
+            </button>
+          ))}
+          <button
+            onClick={() => onAnswer(false, null)}
+            className="rounded-2xl border-2 border-edge bg-white px-5 py-3 text-xl font-bold hover:bg-lavender"
+          >
+            No, keep trying step {now.number}
+          </button>
+        </div>
+        <p className="mt-4 text-muted">Either way, {avatar} carries on alone once you hand the tablet back.</p>
+        <button onClick={onLater} className="mt-3 font-bold text-brand underline">
+          Decide later
+        </button>
+      </div>
     </div>
   );
 }

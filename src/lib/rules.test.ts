@@ -322,7 +322,7 @@ describe("go-back suggestion (FR-LRN-019, FR-LRN-033 to FR-LRN-036)", () => {
   it("declining keeps the stage and needs a whole new streak", () => {
     const h = harness("E");
     h.attempts(40, 40, 40, 40);
-    h.control.answerSuggestion(false);
+    h.control.answerSuggestion(false, null);
     expect(h.control.status).toBe("active");
     expect(h.control.stage).toBe("E");
     expect(h.control.failed).toBe(4); // the counts are kept
@@ -340,6 +340,23 @@ describe("go-back suggestion (FR-LRN-019, FR-LRN-033 to FR-LRN-036)", () => {
     expect(h.control.failed).toBe(0);
     expect(h.control.furthest).toBe("I");
     expect(h.records.suggestions[0]).toMatchObject({ response: "accepted", stage: "T" });
+  });
+
+  it("a stage entered again keeps the counts it had (SRS BR-002, Section 9.2)", () => {
+    const h = harness("E");
+    h.attempts(40, 40, 40, 40); // 4 failed at E, suggestion offered
+    h.control.answerSuggestion(true, "T");
+    expect(h.control.failed).toBe(0);
+    h.attempt(85); // pass at T: back to E
+    expect(h.control.stage).toBe("E");
+    expect(h.control.failed).toBe(4); // E's earlier failures still count towards its limit
+    expect(h.control.evaluable).toBe(4);
+    expect(h.control.streak).toBe(0); // the streak starts again
+    expect(h.control.history).toEqual([]); // and so do the results compared for improving
+    h.attempts(40, 40, 40);
+    expect(h.control.status).not.toBe("ended");
+    h.attempt(40); // the 8th failure at E: ATTEMPT_LIMIT
+    expect(h.control.ending).toBe("endedAtLimit");
   });
 
   it("a pass clears a pending suggestion and records it as ignored", () => {

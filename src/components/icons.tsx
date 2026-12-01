@@ -7,7 +7,7 @@ import type { DrawingStage, Figure, Point } from "@/lib/types";
 const INK = "#23304a";
 const BRAND = "#5e51b8";
 
-interface IconProps {
+export interface IconProps {
   className?: string;
 }
 
@@ -68,91 +68,230 @@ export const Helper = ({ className }: IconProps) => (
   </svg>
 );
 
-// One print for each animal a child can have as their picture. Each is drawn
-// in a 20 x 26 box, toes at the top.
+// The prints on the progress trail. Each is drawn in a 20 x 26 box, toes at
+// the top. Animals that leave the same kind of track share a print: all the
+// cats leave the same paw, all the birds the same three toes. Sea animals,
+// which leave no footprints, leave a trail of bubbles.
+
+/** Dog family (fox, dog): a narrow paw with four toes and small claw marks. */
+const DOG_PAW = (
+  <>
+    <path d="M10 13c3.4 0 6 2.6 6 5.6 0 2.6-2.4 4.4-6 4.4s-6-1.8-6-4.400c0-3 2.6-5.6 6-5.600z" />
+    <ellipse cx="3.6" cy="11" rx="2" ry="2.8" transform="rotate(-18 3.6 11)" />
+    <ellipse cx="7.6" cy="7.4" rx="2" ry="3" />
+    <ellipse cx="12.4" cy="7.4" rx="2" ry="3" />
+    <ellipse cx="16.4" cy="11" rx="2" ry="2.8" transform="rotate(18 16.4 11)" />
+    <path d="M7.6 2.800v-2M12.4 2.800v-2M2.6 6.800l-.8-1.800M17.4 6.800l.8-1.8" fill="none" strokeLinecap="round" />
+  </>
+);
+
+/** Cat family (lion, cat, tiger): a big round paw, four toes, no claws showing. */
+const CAT_PAW = (
+  <>
+    <path d="M10 12.500c4 0 7.5 2.7 7.5 6.2 0 2.9-3 4.8-7.5 4.800s-7.5-1.9-7.5-4.800c0-3.5 3.5-6.2 7.5-6.200z" />
+    <circle cx="3.2" cy="10" r="2.5" />
+    <circle cx="7.6" cy="6" r="2.7" />
+    <circle cx="12.4" cy="6" r="2.7" />
+    <circle cx="16.8" cy="10" r="2.5" />
+  </>
+);
+
+/** Bear family (panda, bear, koala): a wide paw with five round toes. */
+const BEAR_PAW = (
+  <>
+    <ellipse cx="10" cy="17.5" rx="7.5" ry="6" />
+    <circle cx="2.8" cy="10" r="2" />
+    <circle cx="6.2" cy="6.6" r="2.2" />
+    <circle cx="10" cy="5.4" r="2.3" />
+    <circle cx="13.8" cy="6.6" r="2.2" />
+    <circle cx="17.2" cy="10" r="2" />
+  </>
+);
+
+/** Small animals (mouse, hamster, squirrel, hedgehog): a small pad with four thin spread toes. */
+const SMALL_PAW = (
+  <>
+    <ellipse cx="10" cy="19" rx="3.6" ry="3.2" />
+    <path d="M10 16L3.5 10M10 16L7.5 5.5M10 16l2.5-10.5M10 16l6.5-6" fill="none" strokeWidth={1.8} strokeLinecap="round" />
+    <circle cx="3.5" cy="10" r="1.7" />
+    <circle cx="7.5" cy="5.5" r="1.7" />
+    <circle cx="12.5" cy="5.5" r="1.7" />
+    <circle cx="16.5" cy="10" r="1.7" />
+  </>
+);
+
+/** Rabbit: a long back foot with small toes at the front. */
+const RABBIT_FOOT = (
+  <>
+    <ellipse cx="10" cy="16" rx="4.2" ry="8.5" />
+    <circle cx="5.6" cy="5.2" r="1.8" />
+    <circle cx="8.6" cy="3.2" r="1.8" />
+    <circle cx="11.4" cy="3.2" r="1.8" />
+    <circle cx="14.4" cy="5.2" r="1.8" />
+  </>
+);
+
+/** Birds (chicken, bird, owl): three thin toes forward and one back. */
+const BIRD_FOOT = (
+  <>
+    <path d="M10 17L3 5M10 17V2.500M10 17l7-12M10 17v7.5" fill="none" strokeWidth={2.4} strokeLinecap="round" />
+    <circle cx="10" cy="17" r="2.4" />
+  </>
+);
+
+/** Penguin: a webbed foot, wide at the front. */
+const WEBBED_FOOT = (
+  <path d="M10 24L2.5 8.500Q6.2 5.200 10 7.200Q13.8 5.200 17.5 8.500z" strokeLinejoin="round" />
+);
+
+/** Frog: a small heel with three long toes that end in round pads. */
+const FROG_FOOT = (
+  <>
+    <path d="M10 23L3.5 8M10 23V5M10 23l6.5-15" fill="none" strokeWidth={2.6} strokeLinecap="round" />
+    <circle cx="3.5" cy="7" r="2.6" />
+    <circle cx="10" cy="4" r="2.6" />
+    <circle cx="16.5" cy="7" r="2.6" />
+    <circle cx="10" cy="22" r="3.2" />
+  </>
+);
+
+/** Split hooves (cow, pig, giraffe): two halves side by side. */
+const SPLIT_HOOF = (
+  <>
+    <path d="M8.500 24C4 24 2.500 17 3.800 11 4.800 6.500 7.300 3.500 8.500 4z" />
+    <path d="M11.500 24c4.500 0 6-7 4.700-13C15.200 6.500 12.700 3.500 11.500 4z" />
+  </>
+);
+
+/** Horses (unicorn, zebra): a hoof print, shaped like a horseshoe. */
+const HORSE_HOOF = <path d="M3.5 23C1 16 3 4.5 10 4.500S19 16 16.5 23h-3.600c1.8-5.5 1-12.5-2.9-12.500S5.3 17.5 7.1 23z" />;
+
+/** Monkey: a hand, with a palm, four long fingers and a thumb. */
+const MONKEY_HAND = (
+  <>
+    <rect x="5" y="12" width="10.5" height="11.5" rx="4" />
+    <path d="M6.500 12.500V4M9.300 12V2.500M12 12V2.500M14.500 12.500V4.500M5.500 17.500L1.500 12.5" fill="none" strokeWidth={2.4} strokeLinecap="round" />
+  </>
+);
+
+/** Sloth: a round pad with three long curved claws. */
+const SLOTH_FOOT = (
+  <>
+    <ellipse cx="10" cy="19" rx="5.5" ry="5" />
+    <path d="M6 15Q3.500 9 5.500 2.500M10 14Q9.500 8 10.500 1.500M14 15q2.500-6 .5-12.5" fill="none" strokeWidth={2.2} strokeLinecap="round" />
+  </>
+);
+
+/** Elephant: a big round pad with small toenails at the front. */
+const ELEPHANT_FOOT = (
+  <>
+    <circle cx="10" cy="16" r="8" />
+    <circle cx="4.200" cy="6.200" r="1.700" />
+    <circle cx="8" cy="4.200" r="1.700" />
+    <circle cx="12" cy="4.200" r="1.700" />
+    <circle cx="15.800" cy="6.200" r="1.700" />
+  </>
+);
+
+/** Turtle: a broad foot with short claws along the front. */
+const TURTLE_FOOT = (
+  <>
+    <path d="M10 8.500c4.4 0 7.5 3.3 7.5 7.500s-3.1 7.5-7.5 7.5-7.5-3.3-7.5-7.5 3.1-7.5 7.5-7.500z" />
+    <path
+      d="M3.6 8.600L2.4 5.200M7.4 6.200L6.8 2.600M12.6 6.200l.6-3.600M16.4 8.600l1.2-3.4"
+      fill="none"
+      strokeWidth={2.2}
+      strokeLinecap="round"
+    />
+  </>
+);
+
+/** Insects (bee, ladybird, butterfly): six tiny feet, three on each side. */
+const INSECT_FEET = (
+  <>
+    <circle cx="5.5" cy="5" r="2.2" />
+    <circle cx="14.5" cy="5" r="2.2" />
+    <circle cx="4" cy="13" r="2.2" />
+    <circle cx="16" cy="13" r="2.2" />
+    <circle cx="5.5" cy="21" r="2.2" />
+    <circle cx="14.5" cy="21" r="2.2" />
+  </>
+);
+
+/** Snail: the wavy trail it leaves behind. */
+const SNAIL_TRAIL = (
+  <path d="M10 25C3.500 20.500 16.500 15 10 10.500 4.500 6.500 13 3 10 1" fill="none" strokeWidth={3.6} strokeLinecap="round" />
+);
+
+/** Crab: pointed leg marks on both sides, from walking sideways. */
+const CRAB_TRACK = (
+  <path
+    d="M3 7l4-2M2.500 12.500l4.500-1.500M2.500 18l4.500-.5M3 23.500l4-1M17 7l-4-2M17.500 12.500l-4.500-1.500M17.500 18l-4.500-.5M17 23.500l-4-1"
+    fill="none"
+    strokeWidth={2.2}
+    strokeLinecap="round"
+  />
+);
+
+/** Octopus: the round marks of three suckers. */
+const SUCKERS = (
+  <>
+    <circle cx="10" cy="6.5" r="4.5" />
+    <circle cx="5" cy="17" r="4" />
+    <circle cx="15" cy="18.5" r="3.4" />
+  </>
+);
+
+/** Animals that swim and have no feet (dolphin, whale, shark): a trail of bubbles. */
+const BUBBLES = (
+  <>
+    <circle cx="10" cy="19.500" r="4.500" fill="none" strokeWidth={2} />
+    <circle cx="5.500" cy="9.500" r="3" fill="none" strokeWidth={2} />
+    <circle cx="13" cy="4" r="2.200" fill="none" strokeWidth={2} />
+  </>
+);
+
+/** The print for each picture a child can have (lib/profiles.ts, AVATARS). */
 const PRINTS: Record<string, React.ReactNode> = {
-  // Fox: a narrow dog-like paw with four toes and small claw marks.
-  "🦊": (
-    <>
-      <path d="M10 13c3.4 0 6 2.6 6 5.6 0 2.6-2.4 4.4-6 4.4s-6-1.8-6-4.400c0-3 2.6-5.6 6-5.600z" />
-      <ellipse cx="3.6" cy="11" rx="2" ry="2.8" transform="rotate(-18 3.6 11)" />
-      <ellipse cx="7.6" cy="7.4" rx="2" ry="3" />
-      <ellipse cx="12.4" cy="7.4" rx="2" ry="3" />
-      <ellipse cx="16.4" cy="11" rx="2" ry="2.8" transform="rotate(18 16.4 11)" />
-      <path d="M7.6 2.800v-2M12.4 2.800v-2M2.6 6.800l-.8-1.800M17.4 6.800l.8-1.8" fill="none" strokeLinecap="round" />
-    </>
-  ),
-  // Panda: a wide bear paw with five round toes.
-  "🐼": (
-    <>
-      <ellipse cx="10" cy="17.5" rx="7.5" ry="6" />
-      <circle cx="2.8" cy="10" r="2" />
-      <circle cx="6.2" cy="6.6" r="2.2" />
-      <circle cx="10" cy="5.4" r="2.3" />
-      <circle cx="13.8" cy="6.6" r="2.2" />
-      <circle cx="17.2" cy="10" r="2" />
-    </>
-  ),
-  // Frog: a small heel with three long toes that end in round pads.
-  "🐸": (
-    <>
-      <path d="M10 23L3.5 8M10 23V5M10 23l6.5-15" fill="none" strokeWidth={2.6} strokeLinecap="round" />
-      <circle cx="3.5" cy="7" r="2.6" />
-      <circle cx="10" cy="4" r="2.6" />
-      <circle cx="16.5" cy="7" r="2.6" />
-      <circle cx="10" cy="22" r="3.2" />
-    </>
-  ),
-  // Lion: a big round cat paw, four toes, no claws showing.
-  "🦁": (
-    <>
-      <path d="M10 12.500c4 0 7.5 2.7 7.5 6.2 0 2.9-3 4.8-7.5 4.800s-7.5-1.9-7.5-4.800c0-3.5 3.5-6.2 7.5-6.200z" />
-      <circle cx="3.2" cy="10" r="2.5" />
-      <circle cx="7.6" cy="6" r="2.7" />
-      <circle cx="12.4" cy="6" r="2.7" />
-      <circle cx="16.8" cy="10" r="2.5" />
-    </>
-  ),
-  // Octopus: the round marks of three suckers.
-  "🐙": (
-    <>
-      <circle cx="10" cy="6.5" r="4.5" />
-      <circle cx="5" cy="17" r="4" />
-      <circle cx="15" cy="18.5" r="3.4" />
-    </>
-  ),
-  // Unicorn: a hoof print, shaped like a horseshoe.
-  "🦄": <path d="M3.5 23C1 16 3 4.5 10 4.500S19 16 16.5 23h-3.600c1.8-5.5 1-12.5-2.9-12.500S5.3 17.5 7.1 23z" />,
-  // Turtle: a broad foot with short claws along the front.
-  "🐢": (
-    <>
-      <path d="M10 8.500c4.4 0 7.5 3.3 7.5 7.500s-3.1 7.5-7.5 7.5-7.5-3.3-7.5-7.5 3.1-7.5 7.5-7.500z" />
-      <path
-        d="M3.6 8.600L2.4 5.200M7.4 6.200L6.8 2.600M12.6 6.200l.6-3.600M16.4 8.600l1.2-3.4"
-        fill="none"
-        strokeWidth={2.2}
-        strokeLinecap="round"
-      />
-    </>
-  ),
-  // Bee: six tiny feet, three on each side.
-  "🐝": (
-    <>
-      <circle cx="5.5" cy="5" r="2.2" />
-      <circle cx="14.5" cy="5" r="2.2" />
-      <circle cx="4" cy="13" r="2.2" />
-      <circle cx="16" cy="13" r="2.2" />
-      <circle cx="5.5" cy="21" r="2.2" />
-      <circle cx="14.5" cy="21" r="2.2" />
-    </>
-  ),
+  "🦊": DOG_PAW,
+  "🐶": DOG_PAW,
+  "🦁": CAT_PAW,
+  "🐱": CAT_PAW,
+  "🐯": CAT_PAW,
+  "🐼": BEAR_PAW,
+  "🐻": BEAR_PAW,
+  "🐨": BEAR_PAW,
+  "🐭": SMALL_PAW,
+  "🐹": SMALL_PAW,
+  "🐿️": SMALL_PAW,
+  "🦔": SMALL_PAW,
+  "🐰": RABBIT_FOOT,
+  "🐔": BIRD_FOOT,
+  "🐦": BIRD_FOOT,
+  "🦉": BIRD_FOOT,
+  "🐧": WEBBED_FOOT,
+  "🐸": FROG_FOOT,
+  "🐮": SPLIT_HOOF,
+  "🐷": SPLIT_HOOF,
+  "🦒": SPLIT_HOOF,
+  "🦄": HORSE_HOOF,
+  "🦓": HORSE_HOOF,
+  "🐵": MONKEY_HAND,
+  "🦥": SLOTH_FOOT,
+  "🐘": ELEPHANT_FOOT,
+  "🐢": TURTLE_FOOT,
+  "🐝": INSECT_FEET,
+  "🐞": INSECT_FEET,
+  "🦋": INSECT_FEET,
+  "🐌": SNAIL_TRAIL,
+  "🦀": CRAB_TRACK,
+  "🐙": SUCKERS,
+  "🐬": BUBBLES,
+  "🐳": BUBBLES,
+  "🦈": BUBBLES,
 };
 
-/**
- * One step of the trail: a left and a right print, toes pointing the way the
- * trail goes, the second a pace ahead of the first.
- */
-/** The print for the animals that have no print of their own: a round pad and four toes. */
+/** The print for a picture that has none in PRINTS: a round pad and four toes. */
 const PLAIN_PRINT = (
   <>
     <ellipse cx="10" cy="18" rx="6" ry="5.5" />
@@ -170,12 +309,19 @@ interface StepProps {
   done: boolean;
 }
 
-function Step({ avatar, done }: StepProps) {
-  let print = PRINTS[avatar];
+/**
+ * One step of the trail: a left and a right print, toes pointing the way the
+ * trail goes, the second a pace ahead of the first.
+ */
+function Step(props: StepProps) {
+  let print = PRINTS[props.avatar];
   if (print === undefined) {
     print = PLAIN_PRINT;
   }
-  const colour = done ? BRAND : "#c9cddb";
+  let colour = "#c9cddb"; // grey: not reached yet
+  if (props.done) {
+    colour = BRAND;
+  }
   // A print is drawn toes-up in a 20 x 26 box. Turned a quarter turn, its toes point right.
   const walking = (x: number, y: number) => `translate(${x + 26} ${y}) rotate(90)`;
   return (
@@ -195,12 +341,12 @@ function Step({ avatar, done }: StepProps) {
 
 /**
  * Progress through the lesson as a trail of prints walking across the
- * screen: watch, then the three drawing steps. The prints are those of the
- * animal in the child's picture. The step just reached grows for a moment,
- * so the child sees the trail move on.
+ * screen: one pair for each of the three drawing steps. The prints are those
+ * of the animal in the child's picture. The step just reached grows for a
+ * moment, so the child sees the trail move on.
  */
 interface FootprintsProps {
-  /** The index of the step the child has reached: 0 watch, 1 trace, 2 dots, 3 on their own. */
+  /** The index of the step the child has reached: -1 while watching, 0 outline, 1 dots, 2 on their own. */
   reached: number;
   labels: string[];
   avatar: string;
@@ -214,7 +360,7 @@ export function Footprints({ reached, labels, avatar }: FootprintsProps) {
           key={i === reached ? `${label}-now-${reached}` : label}
           aria-label={label}
           aria-current={i === reached ? "step" : undefined}
-          className={i === reached && reached > 0 ? "pop" : undefined}
+          className={i === reached ? "pop" : undefined}
         >
           <Step avatar={avatar} done={i <= reached} />
         </li>

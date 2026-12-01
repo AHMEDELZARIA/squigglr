@@ -25,7 +25,10 @@ export default function WhoIsPractising() {
 
   const choose = async (learner: Learner) => {
     // Switching away from the child in use needs the adult check (SAF-RAY-001).
-    if (active && learner.id !== active.id && !(await ask())) return;
+    if (active !== null && learner.id !== active.id) {
+      const passed = await ask();
+      if (!passed) return;
+    }
     profiles.setActive(learner.id);
     activeChanged();
     router.push("/lessons");
@@ -34,7 +37,7 @@ export default function WhoIsPractising() {
   const add = (avatar: string) => {
     const learner = profiles.create(avatar);
     // The first child becomes the one in use; later ones are chosen by the adult.
-    if (!active) profiles.setActive(learner.id);
+    if (active === null) profiles.setActive(learner.id);
     setLearners(profiles.learners());
     setAdding(false);
     activeChanged();
@@ -47,20 +50,23 @@ export default function WhoIsPractising() {
   return (
     <Screen title="Who's practising?" subtitle="Grown-ups: tap the child who is going to practise.">
       <div className="mt-10 flex flex-wrap justify-center gap-x-10 gap-y-8">
-        {learners.map((learner, i) => (
+        {learners.map((learner, i) => {
+          const practising = active !== null && learner.id === active.id;
+          return (
           <button
             key={learner.id}
             onClick={() => choose(learner)}
             aria-label={`Child ${i + 1}`}
-            aria-pressed={learner.id === active?.id}
+            aria-pressed={practising}
             className="flex flex-col items-center gap-2 rounded-3xl p-2 hover:bg-lavender"
           >
-            <Avatar avatar={learner.avatar} size="lg" selected={learner.id === active?.id} />
-            <span className={`text-lg font-bold ${learner.id === active?.id ? "text-brand" : "text-muted"}`}>
-              {learner.id === active?.id ? "Practising now" : `Child ${i + 1}`}
+            <Avatar avatar={learner.avatar} size="lg" selected={practising} />
+            <span className={`text-lg font-bold ${practising ? "text-brand" : "text-muted"}`}>
+              {practising ? "Practising now" : `Child ${i + 1}`}
             </span>
           </button>
-        ))}
+          );
+        })}
         <button
           onClick={() => setAdding((a) => !a)}
           className="flex flex-col items-center gap-2 rounded-3xl p-2 hover:bg-lavender"
@@ -73,9 +79,10 @@ export default function WhoIsPractising() {
       </div>
 
       {adding && (
-        <div className="mx-auto mt-8 max-w-xl rounded-3xl bg-mint p-5 text-center">
+        <div className="mx-auto mt-8 max-w-3xl rounded-3xl bg-mint p-5 text-center">
           <h2 className="font-sans text-xl font-bold text-green">Choose a picture</h2>
-          <div className="mt-3 flex max-h-[22rem] flex-wrap justify-center gap-3 overflow-y-auto p-1">
+          {/* 36 pictures: 9 columns by 4 rows, so every row is full (6 by 6 on a narrow screen). */}
+          <div className="mt-3 grid grid-cols-6 justify-items-center gap-3 p-1 sm:grid-cols-9">
             {profiles.AVATARS.map((avatar) => (
               <button
                 key={avatar}

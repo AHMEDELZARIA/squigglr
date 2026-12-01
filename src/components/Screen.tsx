@@ -70,9 +70,16 @@ export function Screen({
           <h1 className="text-3xl font-bold sm:text-4xl">{title}</h1>
           {subtitle && <p className="mt-2 text-lg text-muted">{subtitle}</p>}
         </div>
-        <div className="flex justify-end">{right ?? (avatar && <Avatar avatar={avatar} />)}</div>
+        <div className="flex justify-end">{corner(right, avatar)}</div>
       </div>
       {children}
     </Frame>
   );
+}
+
+/** What the top right corner shows: the given content, or else the child's picture, or nothing. */
+function corner(right: React.ReactNode, avatar: string | undefined): React.ReactNode {
+  if (right !== undefined) return right;
+  if (avatar !== undefined && avatar !== "") return <Avatar avatar={avatar} />;
+  return null;
 }

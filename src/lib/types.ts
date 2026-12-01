@@ -124,9 +124,8 @@ export interface Learner {
 
 export type RecordOutcome = "passed" | "notPassed" | "interrupted";
 
-export interface AttemptRecord {
-  id: string;
-  lessonRecordId: string;
+/** An attempt as Lesson Control hands it over, before the store gives it its ids. */
+export interface NewAttempt {
   lesson: string;
   stage: DrawingStage;
   outcome: RecordOutcome;
@@ -138,6 +137,13 @@ export interface AttemptRecord {
   endedAt: number;
 }
 
+/** A saved attempt: a new attempt plus its own id and the lesson record it belongs to. */
+export interface AttemptRecord extends NewAttempt {
+  id: string;
+  lessonRecordId: string;
+}
+
+/** How a lesson ended, or "inProgress" while it runs. */
 export type Ending =
   | "inProgress"
   | "completed"

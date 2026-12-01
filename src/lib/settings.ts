@@ -13,14 +13,10 @@ export interface Range {
   help: string;
 }
 
-const range = (min: number, max: number, label: string, unit: string, help: string): Range => ({
-  min,
-  max,
-  default: Math.round((min + max) / 2), // BR-008: the default is the middle of the range
-  label,
-  unit,
-  help,
-});
+function range(min: number, max: number, label: string, unit: string, help: string): Range {
+  const middle = Math.round((min + max) / 2); // BR-008: the default is the middle of the range
+  return { min: min, max: max, default: middle, label: label, unit: unit, help: help };
+}
 
 /**
  * The first six ranges are the SRS's. The SRS leaves the three idle ranges
@@ -41,10 +37,19 @@ export const RANGES: Record<SettingName, Range> = {
 
 export const SETTING_NAMES = Object.keys(RANGES) as SettingName[];
 
+/** The recommended values: the middle of each range (BR-008). */
 export function defaults(): Settings {
-  const s = {} as Settings;
-  for (const name of SETTING_NAMES) s[name] = RANGES[name].default;
-  return s;
+  return {
+    stagePass: RANGES.stagePass.default,
+    failStreak: RANGES.failStreak.default,
+    attemptLimit: RANGES.attemptLimit.default,
+    improveWindow: RANGES.improveWindow.default,
+    attemptExtension: RANGES.attemptExtension.default,
+    attemptLimitMax: RANGES.attemptLimitMax.default,
+    attemptIdle: RANGES.attemptIdle.default,
+    lessonIdlePrompt: RANGES.lessonIdlePrompt.default,
+    lessonIdleEnd: RANGES.lessonIdleEnd.default,
+  };
 }
 
 /**
@@ -59,17 +64,28 @@ export function check(s: Settings): SettingName[] {
     const r = RANGES[name];
     if (!Number.isInteger(v) || v < r.min || v > r.max) bad.add(name);
   }
-  const rule = (ok: boolean, a: SettingName, b: SettingName) => {
-    if (!ok) {
-      bad.add(a);
-      bad.add(b);
-    }
-  };
-  rule(s.attemptLimit > s.failStreak, "attemptLimit", "failStreak");
-  rule(s.attemptLimitMax >= s.attemptLimit, "attemptLimitMax", "attemptLimit");
-  rule(s.attemptIdle < s.lessonIdlePrompt, "attemptIdle", "lessonIdlePrompt");
-  rule(s.lessonIdlePrompt < s.lessonIdleEnd, "lessonIdlePrompt", "lessonIdleEnd");
-  return [...bad];
+  // Each rule between two values: if it is broken, both values are marked.
+  markIfBroken(bad, s.attemptLimit > s.failStreak, "attemptLimit", "failStreak");
+  markIfBroken(bad, s.attemptLimitMax >= s.attemptLimit, "attemptLimitMax", "attemptLimit");
+  markIfBroken(bad, s.attemptIdle < s.lessonIdlePrompt, "attemptIdle", "lessonIdlePrompt");
+  markIfBroken(bad, s.lessonIdlePrompt < s.lessonIdleEnd, "lessonIdlePrompt", "lessonIdleEnd");
+  return Array.from(bad);
+}
+
+function markIfBroken(bad: Set<SettingName>, ruleHolds: boolean, a: SettingName, b: SettingName): void {
+  if (!ruleHolds) {
+    bad.add(a);
+    bad.add(b);
+  }
+}
+
+/** A separate copy of the values, so changing one does not change the other. */
+export function copySettings(s: Settings): Settings {
+  const copy = defaults();
+  for (const name of SETTING_NAMES) {
+    copy[name] = s[name];
+  }
+  return copy;
 }
 
 /**
@@ -91,9 +107,14 @@ export function load(learnerId: string): Settings {
   for (const name of SETTING_NAMES) {
     const value = saved[name];
     const r = RANGES[name];
-    if (typeof value === "number" && Number.isInteger(value) && value >= r.min && value <= r.max) s[name] = value;
+    if (typeof value === "number" && Number.isInteger(value) && value >= r.min && value <= r.max) {
+      s[name] = value;
+    }
   }
-  return check(s).length === 0 ? s : defaults();
+  if (check(s).length > 0) {
+    return defaults();
+  }
+  return s;
 }
 
 /**
@@ -106,17 +127,20 @@ export function save(learnerId: string, s: Settings): void {
   if (check(s).length > 0) throw new Error("invalidSettings");
   const chosen: Partial<Settings> = {};
   for (const name of SETTING_NAMES) {
-    if (s[name] !== RANGES[name].default) chosen[name] = s[name];
+    if (s[name] !== RANGES[name].default) {
+      chosen[name] = s[name];
+    }
   }
   storage.put("settings", learnerId, chosen, learnerId);
 }
 
-/** Whether the helper talks and plays sounds for this learner (the audio setting, NFR-UX-010). On unless turned off. */
 /** The per-child options that are not lesson settings. */
 interface Options {
+  /** Whether the helper talks and plays sounds for this learner (NFR-UX-010). */
   audio: boolean;
 }
 
+/** Whether the helper talks and plays sounds for this learner. On unless turned off. */
 export function audio(learnerId: string): boolean {
   const options = storage.get<Options>("options", learnerId);
   if (options === null) {

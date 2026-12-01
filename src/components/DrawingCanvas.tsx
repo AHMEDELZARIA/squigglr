@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef } from "react";
-import { ARROW_REST_MS, ARROW_SPEED, CANVAS_UNITS, DEMO_DRAW_MS, PALM_MS } from "@/lib/constants";
+import { ARROW_REST_MS, ARROW_SPEED, CANVAS_UNITS, DEMO_DRAW_MS, HELD_INPUT_MS, PALM_MS } from "@/lib/constants";
 import type { Guide, Path, Point, Stroke } from "@/lib/types";
 
 // M01 Input Device and M02 Display in one component. It turns the browser's
@@ -12,15 +12,24 @@ import type { Guide, Path, Point, Stroke } from "@/lib/types";
 /** Positions closer together than this, in drawing units, are thinned out. */
 const MIN_STEP = 2;
 
-/** The arrow that shows the child where to start and which way to go. */
+/**
+ * The arrow that shows the child which way to go, from one dot to the next.
+ * Each trip covers one leg, then the arrow rests; the next trip starts where
+ * the last one ended. After the last leg it starts again at the first.
+ */
 interface Arrow {
-  /** The path the arrow moves along. */
-  path: Path;
-  /** How far along the path it goes before resting, in drawing units. */
-  reach: number;
+  /** The legs, in order: for a lesson, its parts (the square's sides, the circle's quarters). */
+  legs: Path[];
 }
 
 /** A point on a path, and the direction of travel there (an angle in radians). */
+/** One band of the glow over a missing stretch. */
+interface GlowBand {
+  colour: string;
+  /** In drawing units. */
+  width: number;
+}
+
 interface PointOnPath {
   at: Point;
   angle: number;
@@ -46,10 +55,10 @@ interface Props {
   /** Where the drawing starts, shown as a green dot, as in the demonstration. */
   startDot?: Point;
   /**
-   * A small arrow that travels along the path from its start, to show which
-   * way to go. It goes as far as `reach` (a distance along the path), rests,
-   * and sets off again. It moves along the shape; it does not draw it. It is
-   * only shown while the child is not drawing.
+   * A small arrow that travels from one dot to the next, to show which way to
+   * go: one leg per trip, a rest, then the next leg, and round again. It moves
+   * along the shape; it does not draw it. It is only shown while the child is
+   * not drawing.
    */
   arrow?: Arrow;
 }
@@ -101,11 +110,25 @@ export function DrawingCanvas(props: Props) {
   const latest = useRef(props);
   latest.current = props;
 
-  const paint = useCallback((demoProgress?: number, arrowAt?: number) => {
+  const paint = useCallback((demoProgress?: number, arrowLeg?: number, arrowAt?: number) => {
     const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) return;
-    const { guide, strokes, demonstration, marks, glow, startDot, arrow } = latest.current;
+    if (canvas === null) return;
+    const ctx = canvas.getContext("2d");
+    if (ctx === null) return;
+    const now = latest.current;
+    const guide = now.guide;
+    const strokes = now.strokes;
+    const demonstration = now.demonstration;
+    const startDot = now.startDot;
+    const arrow = now.arrow;
+    let marks: Point[] = [];
+    if (now.marks !== undefined) {
+      marks = now.marks;
+    }
+    let glow: Path[] = [];
+    if (now.glow !== undefined) {
+      glow = now.glow;
+    }
     const scale = canvas.width / CANVAS_UNITS;
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, CANVAS_UNITS, CANVAS_UNITS);
@@ -113,17 +136,19 @@ export function DrawingCanvas(props: Props) {
     ctx.lineJoin = "round";
 
     // The glow over a stretch that was not drawn: a wide pale band, under everything else.
-    for (const [colour, width] of [
-      ["#fdf8e6", 130],
-      ["#f9e7a0", 80],
-    ] as const) {
-      ctx.strokeStyle = colour;
-      ctx.lineWidth = width;
-      (glow ?? []).forEach((p) => trace(ctx, p));
+    // Two bands: a wide very pale one, then a narrower, stronger one on top.
+    const bands: GlowBand[] = [
+      { colour: "#fdf8e6", width: 130 },
+      { colour: "#f9e7a0", width: 80 },
+    ];
+    for (const band of bands) {
+      ctx.strokeStyle = band.colour;
+      ctx.lineWidth = band.width;
+      glow.forEach((p) => trace(ctx, p));
     }
 
     // Marks that show where something is missing: a soft glow, drawn under the strokes.
-    (marks ?? []).forEach((p) => {
+    marks.forEach((p) => {
       ctx.fillStyle = "#f9e7a0";
       ctx.beginPath();
       ctx.arc(p.x, p.y, 60, 0, Math.PI * 2);
@@ -155,15 +180,16 @@ export function DrawingCanvas(props: Props) {
       ctx.arc(startDot.x, startDot.y, 24, 0, Math.PI * 2);
       ctx.fill();
     }
-    if (arrow && arrowAt !== undefined && current.current === null) {
-      // The arrow: a head with a short tail behind it, at `arrowAt` along the path.
-      const head = along(arrow.path, arrowAt);
+    if (arrow && arrowLeg !== undefined && arrowAt !== undefined && current.current === null) {
+      // The arrow: a head with a short tail behind it, `arrowAt` along leg number `arrowLeg`.
+      const leg = arrow.legs[arrowLeg];
+      const head = along(leg, arrowAt);
       ctx.strokeStyle = "#2e8b6e";
       ctx.fillStyle = "#2e8b6e";
       ctx.lineWidth = 10;
       ctx.beginPath();
       for (let d = Math.max(0, arrowAt - ARROW_TAIL); d <= arrowAt; d += 8) {
-        const p = along(arrow.path, d).at;
+        const p = along(leg, d).at;
         if (d === Math.max(0, arrowAt - ARROW_TAIL)) ctx.moveTo(p.x, p.y);
         else ctx.lineTo(p.x, p.y);
       }
@@ -225,17 +251,17 @@ export function DrawingCanvas(props: Props) {
     return () => observer.disconnect();
   }, [paint]);
 
-  // The arrow's trip is timed from when it first appears, or its reach
-  // changes, and not from each repaint of the screen around it.
-  const arrowReach = props.arrow?.reach;
+  // The arrow's trips are timed from when it appears, and not from each
+  // repaint of the screen around it. Each time it appears it starts at the first leg.
+  const arrowShown = props.arrow !== undefined;
   const arrowSince = useRef(0);
   useEffect(() => {
     arrowSince.current = performance.now();
-  }, [arrowReach]);
+  }, [arrowShown]);
 
   // Repaint when what should be shown changes, and run the demonstration or the arrow.
   useEffect(() => {
-    if (!props.demonstration && arrowReach === undefined) return void paint();
+    if (!props.demonstration && !arrowShown) return void paint();
     let frame = 0;
     const start = performance.now();
     const loop = (now: number) => {
@@ -245,16 +271,31 @@ export function DrawingCanvas(props: Props) {
         // never starts drawing again just before the stage changes.
         const progress = (now - start) / DEMO_DRAW_MS;
         paint(Math.min(1, progress));
-      } else if (arrowReach !== undefined) {
-        const trip = (arrowReach / ARROW_SPEED) * 1000;
-        const elapsed = (now - arrowSince.current) % (trip + ARROW_REST_MS);
-        paint(undefined, Math.min(arrowReach, (elapsed / 1000) * ARROW_SPEED));
+      } else if (latest.current.arrow !== undefined) {
+        // Which leg the arrow is on, and how far along it: each leg takes its length at
+        // ARROW_SPEED, then a rest of ARROW_REST_MS, and after the last leg it goes round again.
+        const legs = latest.current.arrow.legs;
+        const tripMs: number[] = [];
+        let roundMs = 0;
+        for (const leg of legs) {
+          const ms = (pathLength(leg) / ARROW_SPEED) * 1000 + ARROW_REST_MS;
+          tripMs.push(ms);
+          roundMs += ms;
+        }
+        let elapsed = (now - arrowSince.current) % roundMs;
+        let legIndex = 0;
+        while (elapsed >= tripMs[legIndex]) {
+          elapsed -= tripMs[legIndex];
+          legIndex += 1;
+        }
+        const legLength = pathLength(legs[legIndex]);
+        paint(undefined, legIndex, Math.min(legLength, (elapsed / 1000) * ARROW_SPEED));
       }
       frame = requestAnimationFrame(loop);
     };
     frame = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(frame);
-  }, [props.demonstration, arrowReach, props.startDot, props.guide, props.strokes, props.marks, props.glow, paint]);
+  }, [props.demonstration, arrowShown, props.startDot, props.guide, props.strokes, props.marks, props.glow, paint]);
 
   /** Maps a pointer position to drawing units, so a point keeps its place if the canvas is resized. */
   /** Maps a pointer position to drawing units, so a point keeps its place if the canvas is resized. */
@@ -293,7 +334,7 @@ export function DrawingCanvas(props: Props) {
   useEffect(() => {
     const timer = setInterval(() => {
       if (pointerId.current !== null) latest.current.onInput(Date.now());
-    }, 250);
+    }, HELD_INPUT_MS);
     return () => clearInterval(timer);
   }, []);
 

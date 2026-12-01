@@ -7,7 +7,7 @@ Module numbers are those of the Module Guide and the MIS. Modules not listed are
 | M01 Input Device | `components/DrawingCanvas.tsx` (pointer events to strokes) |
 | M02 Display | `components/DrawingCanvas.tsx` (painting), `components/StrokePreview.tsx`, `components/LessonIcon.tsx`, `components/Avatar.tsx`, `components/icons.tsx` |
 | M03 Audio Output | `lib/audio.ts` |
-| M04 Guided Lesson Control | `lib/lessonControl.ts` |
+| M04 Guided Lesson Control | `lib/lessonControl.ts`, `lib/stages.ts` (the stages, in order) |
 | M05 Lesson Catalogue | `lib/catalogue.ts` |
 | M06 Attempt | `lib/attempt.ts` |
 | M07 Attempt Evaluation | `lib/evaluation.ts` |

@@ -1,7 +1,7 @@
 // Helpers for the unit tests: prepared strokes and an in-memory record store.
 
 import type { RecordStore } from "./records";
-import type { AttemptRecord, Ending, Path, Point, Stage, Stroke, Suggestion, TimedPoint } from "./types";
+import type { DrawingStage, Ending, NewAttempt, Path, Point, Stage, Stroke, Suggestion, SuggestionResponse, TimedPoint } from "./types";
 
 /** A stroke through the given points, with extra points every 10 units, like real input. */
 export function stroke(...points: Point[]): Stroke {
@@ -29,28 +29,46 @@ export function squareStroke(dx = 0, dy = 0, scale = 1): Stroke {
   return stroke(p(250, 250), p(750, 250), p(750, 750), p(250, 750), p(250, 250));
 }
 
-export interface MemoryRecords extends RecordStore {
-  attempts: Omit<AttemptRecord, "id" | "lessonRecordId">[];
-  suggestions: Suggestion[];
-  extensions: number;
-  ending: Ending;
-  furthest: Stage;
+/** A record store that keeps everything in memory, so the tests can read what was saved. */
+export class MemoryRecords implements RecordStore {
+  attempts: NewAttempt[] = [];
+  suggestions: Suggestion[] = [];
+  extensions = 0;
+  ending: Ending = "inProgress";
+  furthest: Stage = "D";
+
+  startLesson(): string {
+    return "r1";
+  }
+
+  saveAttempt(recordId: string, attempt: NewAttempt): void {
+    this.attempts.push(attempt);
+  }
+
+  recordPass(): void {
+    // the tests read passes from the lesson, not from here
+  }
+
+  recordExtension(): void {
+    this.extensions += 1;
+  }
+
+  offerSuggestion(recordId: string, from: DrawingStage, at: number): number {
+    this.suggestions.push({ from: from, offeredAt: at, response: "pending", stage: null });
+    return this.suggestions.length - 1;
+  }
+
+  answerSuggestion(recordId: string, index: number, response: SuggestionResponse, stage: DrawingStage | null): void {
+    this.suggestions[index].response = response;
+    this.suggestions[index].stage = stage;
+  }
+
+  endLesson(recordId: string, ending: Ending, furthest: Stage): void {
+    this.ending = ending;
+    this.furthest = furthest;
+  }
 }
 
 export function memoryRecords(): MemoryRecords {
-  const m: MemoryRecords = {
-    attempts: [],
-    suggestions: [],
-    extensions: 0,
-    ending: "inProgress",
-    furthest: "D",
-    startLesson: () => "r1",
-    saveAttempt: (_r, a) => void m.attempts.push(a),
-    recordPass: () => {},
-    recordExtension: () => void (m.extensions += 1),
-    offerSuggestion: (_r, from, at) => m.suggestions.push({ from, offeredAt: at, response: "pending", stage: null }) - 1,
-    answerSuggestion: (_r, i, response, stage) => void Object.assign(m.suggestions[i], { response, stage }),
-    endLesson: (_r, ending, furthest) => void Object.assign(m, { ending, furthest }),
-  };
-  return m;
+  return new MemoryRecords();
 }

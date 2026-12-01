@@ -16,15 +16,21 @@ export default function PickALesson() {
   const { learner, ready } = useActiveLearner();
 
   useEffect(() => {
-    if (ready && !learner) router.replace("/");
+    if (ready && learner === null) router.replace("/");
   }, [ready, learner, router]);
+
+  // Until the active child is known, the screen shows no picture.
+  let avatar = "";
+  if (learner !== null) {
+    avatar = learner.avatar;
+  }
 
   return (
     <Screen
       title="Pick a lesson"
-      subtitle={<>Tap a picture to choose {learner?.avatar}&apos;s lesson.</>}
+      subtitle={<>Tap a picture to choose {avatar}&apos;s lesson.</>}
       back="/"
-      avatar={learner?.avatar}
+      avatar={avatar}
     >
       <div className="mt-12 flex flex-wrap justify-center gap-8">
         {LESSONS.map((lesson) => (

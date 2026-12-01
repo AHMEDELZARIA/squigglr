@@ -97,11 +97,11 @@ function Step(props: StepProps) {
 
 /**
  * Progress through the lesson as a trail of prints walking across the
- * screen: watch, then the three drawing steps. The step just reached grows for a moment,
- * so the child sees the trail move on.
+ * screen: one pair for each of the three drawing steps. The step just reached
+ * grows for a moment, so the child sees the trail move on.
  */
 interface FootprintsProps {
-  /** The index of the step the child has reached: 0 watch, 1 trace, 2 dots, 3 on their own. */
+  /** The index of the step the child has reached: -1 while watching, 0 outline, 1 dots, 2 on their own. */
   reached: number;
   labels: string[];
 }
@@ -114,7 +114,7 @@ export function Footprints({ reached, labels }: FootprintsProps) {
           key={i === reached ? `${label}-now-${reached}` : label}
           aria-label={label}
           aria-current={i === reached ? "step" : undefined}
-          className={i === reached && reached > 0 ? "pop" : undefined}
+          className={i === reached ? "pop" : undefined}
         >
           <Step done={i <= reached} />
         </li>

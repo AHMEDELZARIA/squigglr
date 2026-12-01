@@ -3164,11 +3164,11 @@ function Step(props: StepProps) {
 
 /**
  * Progress through the lesson as a trail of prints walking across the
- * screen: watch, then the three drawing steps. The step just reached grows for a moment,
- * so the child sees the trail move on.
+ * screen: one pair for each of the three drawing steps. The step just reached
+ * grows for a moment, so the child sees the trail move on.
  */
 interface FootprintsProps {
-  /** The index of the step the child has reached: 0 watch, 1 trace, 2 dots, 3 on their own. */
+  /** The index of the step the child has reached: -1 while watching, 0 outline, 1 dots, 2 on their own. */
   reached: number;
   labels: string[];
 }
@@ -3181,7 +3181,7 @@ export function Footprints({ reached, labels }: FootprintsProps) {
           key={i === reached ? `${label}-now-${reached}` : label}
           aria-label={label}
           aria-current={i === reached ? "step" : undefined}
-          className={i === reached && reached > 0 ? "pop" : undefined}
+          className={i === reached ? "pop" : undefined}
         >
           <Step done={i <= reached} />
         </li>
@@ -3836,8 +3836,11 @@ type RouteParams = {
 // Control, which is also ticked twice a second. All the rules live in
 // lib/lessonControl.ts; nothing here decides a pass.
 
-/** The names on the progress trail, one for each stage, in order. */
-const STEP_LABELS: string[] = stages.STAGES.map((step) => step.name);
+/**
+ * The names on the progress trail: one pair of prints for each drawing stage,
+ * in order. The demonstration has none, so the trail is all grey while it plays.
+ */
+const STEP_LABELS: string[] = stages.DRAWING_STAGES.map((stage) => stages.info(stage).name);
 const NO_GUIDE: Guide = { outline: [], endpoints: [] };
 const NO_FIT: Fit = { scale: 1, dx: 0, dy: 0 };
 
@@ -4309,12 +4312,19 @@ function fitOf(evaluation: Evaluation | null): Fit {
   return evaluation.fit;
 }
 
-/** The step reached on the progress trail: the current stage, or the last one once the lesson is complete. */
+/**
+ * The step reached on the progress trail: -1 during the demonstration (no
+ * prints yet), 0 at the first drawing stage, and the last step once the
+ * lesson is complete.
+ */
 function reachedStep(c: LessonControl): number {
   if (c.ending === "completed") {
-    return stages.STAGES.length - 1;
+    return stages.DRAWING_STAGES.length - 1;
   }
-  return stages.position(c.stage);
+  if (c.stage === "D") {
+    return -1;
+  }
+  return stages.DRAWING_STAGES.indexOf(c.stage);
 }
 
 interface GoBackCardProps {
@@ -5249,7 +5259,7 @@ The code follows one rule: **a class only for something that changes over time a
 | The helper's lines are spoken, with a chime when a step is done | NFR-UX-010; NFR-UX-002 | A child who cannot read gets nothing from a speech bubble, and the peer session was run with the lines read aloud. The voice is the browser's own for now, with an on/off switch. |
 | A demo panel shows the result and the counters | BR-006; FR-LRN-022 | It lets the teaching team see the rules working. The SRS does not want a result shown to the child, so the panel is labelled for adults and must be hidden before real use. |
 | Screen layouts follow the lo-fi prototype; colours follow the A-Sense presentation; the style is one rounded font, thin line icons and soft-edged white cards | NFR-UX-001, NFR-UX-002, NFR-UX-004 | The prototype was tried with a parent and child, so its layout is the best evidence the team has. It is black and white on purpose; the colours come from the slides. The team wanted the calm, plain feel of a note-taking app, which also suits the SRS's call for uncluttered child screens. On an iPad or a Mac the font is the system's rounded face; elsewhere Nunito, an open rounded font, is loaded in its place. |
-| Progress through the lesson is a trail of paw prints, walking across the screen | NFR-UX-002; NFR-UX-001; G.1 | Pictures, not text, and nothing for the child to press. The peer tester saw the prototype's footprints filling in but did not read them as progress, and asked for prints that walk along a path and move when a step is done. The step just reached grows for a moment, while input is paused, so nothing moves while the child draws. |
+| Progress through the lesson is a trail of paw prints, walking across the screen | NFR-UX-002; NFR-UX-001; G.1 | Pictures, not text, and nothing for the child to press. The peer tester saw the prototype's footprints filling in but did not read them as progress, and asked for prints that walk along a path and move when a step is done. There is one pair of prints for each drawing step, three in all: the trail is grey while the demonstration plays, and the first pair fills in when practice starts. The step just reached grows for a moment, while input is paused, so nothing moves while the child draws. |
 
 <a id="peer-session"></a>
 ### After the paper-prototype session with another group
